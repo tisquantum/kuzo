@@ -11,6 +11,8 @@
 //   kuzo --iso <disc.iso>             straight into the game (also --game, and an
 //                                     .iso dropped on the program); a folder with
 //                                     the disc's files works too
+//   kuzo --prepare --iso <disc.iso>   only makes the game from the disc (ps2_game_build.h),
+//                                     without a window; "progress 0.4 text" lines on stdout
 //   kuzo --data <folder>              saves, settings, screenshots, logs and cache
 //   kuzo <SCUS_971.40> [...]          as before: that file, from the current folder
 //
@@ -27,6 +29,7 @@ namespace ps2x::launch
         std::filesystem::path game; // picked on the command line
         std::filesystem::path data;
         bool play = false; // no launcher window
+        bool prepare = false;
         bool help = false;
         std::string error; // an option that makes no sense
     };
@@ -34,7 +37,7 @@ namespace ps2x::launch
 
     // Makes the data folder, starts the log in it and makes it the current
     // folder. False when it can't be written.
-    bool enterData(const std::filesystem::path &data);
+    bool enterData(const std::filesystem::path &data, bool log = true);
 
     // The copy the player used last (or the source folder's own); empty: none.
     std::filesystem::path lastGame();
@@ -52,6 +55,9 @@ namespace ps2x::launch
     // drivers need are copied to cache/disc.
     Game check(const std::filesystem::path &game);
 
-    // The launcher window (ps2_launcher.cpp). True to play `game`.
-    bool showWindow(Game &game);
+    // The launcher window (ps2_launcher.cpp). True to play `game`, which is made
+    // from the disc first when it has to be; at once with `play`.
+    bool showWindow(Game &game, bool play);
+    // --prepare: the exit code.
+    int prepare(const Game &game);
 }

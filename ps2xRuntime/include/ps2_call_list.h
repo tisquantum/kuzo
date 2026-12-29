@@ -538,7 +538,6 @@
     X(sceSifInitRpc)                          \
     X(sceSifIsAliveIop)                       \
     X(sceSifLoadElf)                          \
-    X(sceSifLoadElfPart)                      \
     X(sceSifLoadFileReset)                    \
     X(sceSifLoadIopHeap)                      \
     X(sceSifLoadModuleBuffer)                 \

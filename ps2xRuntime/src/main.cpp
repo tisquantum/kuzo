@@ -19,6 +19,7 @@ void ps2xSetCsrFieldRead(bool active);              // ps2_memory.cpp
 #include "runtime/ps2_input.h"
 #include "runtime/ps2_prompts.h"
 #include "runtime/ps2_launch.h"
+#include "runtime/ps2_game_build.h"
 #include "runtime/gs/gs_gpu.h"
 #include <thread>
 
@@ -3043,17 +3044,20 @@ int main(int argc, char *argv[])
                                     "kuzo [--iso <disc image or folder>] [--play] [--data <folder>]\n\n"
                                     "--iso (or --game)\tstarts that copy of the game right away\n"
                                     "--play\tstarts the copy used last, without the launcher\n"
+                                    "--prepare\tonly makes the game from your disc, without a window\n"
                                     "--data\twhere saves, settings and logs go");
             std::_Exit(options.error.empty() ? 0 : 2);
         }
         if (options.elf.empty())
         {
-            if (!ps2x::launch::enterData(options.data))
+            if (!ps2x::launch::enterData(options.data, !options.prepare))
             {
                 ps2x::host::showMessage("Kuzo can't write to " + options.data.string());
                 std::_Exit(1);
             }
             game = ps2x::launch::check(options.game.empty() ? ps2x::launch::lastGame() : options.game);
+            if (options.prepare)
+                std::_Exit(ps2x::launch::prepare(game));
             const char *launched = std::getenv("RECOMPLAUNCHER");
             const bool direct = options.play || (launched && launched[0] == '1');
             if (direct && !game.ok)
@@ -3062,7 +3066,9 @@ int main(int argc, char *argv[])
                 if (launched)
                     std::_Exit(ps2x::launch::kExitNoGame);
             }
-            if (!(direct && game.ok) && !ps2x::launch::showWindow(game))
+            // The window also shows the game being made from the disc, which happens once.
+            const bool built = !ps2x::build::needed() || (game.ok && ps2x::build::ready(game.elf));
+            if (!(direct && game.ok && built) && !ps2x::launch::showWindow(game, direct && game.ok))
                 std::_Exit(0);
             if (!options.game.empty() && game.ok && !launched)
                 ps2x::launch::rememberGame(options.game);
@@ -3133,6 +3139,14 @@ int main(int argc, char *argv[])
                 static_cast<HostUi *>(userData)->debugPanel.shutdown();
             },
             &hostUi);
+#endif
+#if defined(_WIN32)
+        if (std::string error; ps2x::build::needed() && !ps2x::build::load(error))
+        {
+            std::cerr << error << std::endl;
+            ps2x::host::showMessage(error);
+            std::_Exit(1);
+        }
 #endif
         if (!runtime.initialize(windowTitle.c_str()))
         {

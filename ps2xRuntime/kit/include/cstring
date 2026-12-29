@@ -1,0 +1,9 @@
+#pragma once
+// The few parts of the C++ library the game's code uses, so that compiling it
+// needs no SDK.
+#include <stddef.h>
+namespace std
+{
+    [[gnu::always_inline]] inline void *memcpy(void *to, const void *from, size_t size) { return __builtin_memcpy(to, from, size); }
+    [[gnu::always_inline]] inline void *memset(void *to, int value, size_t size) { return __builtin_memset(to, value, size); }
+}

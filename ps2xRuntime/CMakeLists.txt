@@ -394,6 +394,7 @@ add_library(ps2_runtime STATIC
     src/lib/ps2_prompts.cpp
     src/lib/ps2_disc.cpp
     src/lib/ps2_launch.cpp
+    src/lib/ps2_game_build.cpp
     src/lib/ps2_screenshot.cpp
     src/lib/ps2_profiler.cpp
     src/lib/ps2_rom_device.cpp
@@ -573,6 +574,28 @@ if(PS2X_ENABLE_DEBUG_UI AND NOT PS2X_IS_VITA AND NOT PS2X_IS_ANDROID)
 endif()
 
 ps2x_stage_ffmpeg_runtime_dlls(ps2EntryRunner)
+
+# What the program needs to make the game from the player's disc (ps2_game_build.cpp).
+# Clang comes from an installed LLVM; a release adds its own (tools/package.py).
+if(WIN32 AND TARGET ps2_recomp)
+    set(PS2X_KIT_DIR "$<TARGET_FILE_DIR:ps2EntryRunner>/kit")
+    set(PS2X_KIT_GAME "${CMAKE_CURRENT_SOURCE_DIR}/../games/mark-of-kri")
+    set(PS2X_KIT_INCLUDE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    add_custom_target(kuzo_kit ALL
+        COMMAND "${CMAKE_COMMAND}" -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/kit" "${PS2X_KIT_DIR}"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${PS2X_KIT_DIR}/include/runtime"
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+            "${PS2X_KIT_INCLUDE}/ps2_call_list.h" "${PS2X_KIT_INCLUDE}/ps2_runtime_macros.h" "${PS2X_KIT_DIR}/include"
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+            "${PS2X_KIT_INCLUDE}/runtime/ps2_address.h" "${PS2X_KIT_INCLUDE}/runtime/ps2_game_library.h"
+            "${PS2X_KIT_INCLUDE}/runtime/ps2_memory_map.h" "${PS2X_KIT_INCLUDE}/runtime/r5900_context.h" "${PS2X_KIT_DIR}/include/runtime"
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+            "${PS2X_KIT_GAME}/config.toml" "${PS2X_KIT_GAME}/functions.csv" "$<TARGET_FILE:ps2_recomp>" "${PS2X_KIT_DIR}"
+        DEPENDS ps2_recomp
+        VERBATIM
+    )
+    add_dependencies(ps2EntryRunner kuzo_kit)
+endif()
 
 if(PS2X_IS_VITA)
     set(VITA_MKSFOEX_FLAGS "${VITA_MKSFOEX_FLAGS} -d PARENTAL_LEVEL=1") 

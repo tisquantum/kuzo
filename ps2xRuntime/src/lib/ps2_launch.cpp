@@ -1,10 +1,12 @@
 #include "runtime/ps2_launch.h"
 
 #include "runtime/ps2_disc.h"
+#include "runtime/ps2_game_build.h"
 #include "runtime/ps2_input.h"
 
 #include <algorithm>
 #include <cctype>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -131,6 +133,8 @@ namespace ps2x::launch
                 continue;
             if (arg == "--play")
                 options.play = true;
+            else if (arg == "--prepare")
+                options.prepare = true;
             else if (arg == "--help" || arg == "-h")
                 options.help = true;
             else if (i == 1 && arg.rfind("--", 0) != 0)
@@ -156,13 +160,15 @@ namespace ps2x::launch
         return options;
     }
 
-    bool enterData(const std::filesystem::path &data)
+    bool enterData(const std::filesystem::path &data, bool log)
     {
         std::error_code error;
         fs::create_directories(data, error);
         fs::current_path(data, error);
         if (error)
             return false;
+        if (!log)
+            return true;
         // One log for each run, the last five kept.
         fs::create_directories("logs", error);
         std::vector<fs::path> logs;
@@ -194,6 +200,41 @@ namespace ps2x::launch
     {
         const std::u8string text = game.u8string();
         std::ofstream(kLastGame, std::ios::binary | std::ios::trunc).write(reinterpret_cast<const char *>(text.data()), static_cast<std::streamsize>(text.size()));
+    }
+
+    int prepare(const Game &game)
+    {
+        auto say = [](const std::string &line)
+        {
+            std::printf("%s\n", line.c_str());
+            std::fflush(stdout);
+        };
+        if (!game.ok)
+        {
+            say("wrong-input game " + game.message);
+            return kExitNoGame;
+        }
+        if (!ps2x::build::needed() || ps2x::build::ready(game.elf))
+        {
+            say("progress 1 Already built");
+            return 0;
+        }
+        std::string error;
+        int shown = -1;
+        const ps2x::build::Result result = ps2x::build::make(game.elf, [&](double part, const std::string &text)
+                                                             {
+            if (const int percent = static_cast<int>(part * 100.0); percent > shown)
+            {
+                shown = percent;
+                char number[16];
+                std::snprintf(number, sizeof(number), "%.2f", part);
+                say(std::string("progress ") + number + " " + text);
+            }
+            return true; }, error);
+        if (result == ps2x::build::Result::Done)
+            return 0;
+        say(error);
+        return 1;
     }
 
     Game check(const std::filesystem::path &picked)

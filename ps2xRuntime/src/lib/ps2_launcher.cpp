@@ -3,6 +3,7 @@
 #include "runtime/ps2_launch.h"
 
 #include "ps2_options_menu.h"
+#include "runtime/ps2_game_build.h"
 #include "runtime/ps2_input.h"
 
 #include "imgui.h"
@@ -10,9 +11,13 @@
 #include "rlImGui.h"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdlib>
 #include <filesystem>
+#include <mutex>
 #include <string>
+#include <thread>
 
 namespace
 {
@@ -70,9 +75,82 @@ namespace
         ImGui::PopStyleColor(4);
         return pressed;
     }
+
+    // Making the game from the disc, on its own thread.
+    class Build
+    {
+    public:
+        ~Build() { stop(); }
+
+        void start(const std::filesystem::path &elf)
+        {
+            stop();
+            m_cancel = false;
+            m_running = true;
+            m_done = false;
+            m_part = 0.0f;
+            m_error.clear();
+            m_begun = std::chrono::steady_clock::now();
+            m_thread = std::thread([this, elf]
+                                   {
+                std::string error;
+                const auto result = ps2x::build::make(elf, [this](double part, const std::string &text)
+                {
+                    std::lock_guard lock(m_mutex);
+                    m_part = static_cast<float>(part);
+                    m_text = text;
+                    return !m_cancel; }, error);
+                std::lock_guard lock(m_mutex);
+                if (result == ps2x::build::Result::Failed)
+                    m_error = error;
+                m_done = result == ps2x::build::Result::Done;
+                m_running = false; });
+        }
+
+        void stop()
+        {
+            m_cancel = true;
+            if (m_thread.joinable())
+                m_thread.join();
+        }
+
+        bool running() const { return m_running; }
+        // Once, when it has finished well.
+        bool takeDone() { return !m_running && m_done.exchange(false); }
+        std::string error()
+        {
+            std::lock_guard lock(m_mutex);
+            return m_error;
+        }
+
+        void draw(float scale)
+        {
+            std::lock_guard lock(m_mutex);
+            ImGui::TextWrapped("%s...", m_text.empty() ? "Starting" : m_text.c_str());
+            ImGui::PushStyleColor(ImGuiCol_PlotHistogram, kGold);
+            ImGui::ProgressBar(m_part, ImVec2(-1.0f, 12.0f * scale), "");
+            ImGui::PopStyleColor();
+            const double gone = std::chrono::duration<double>(std::chrono::steady_clock::now() - m_begun).count();
+            if (m_part > 0.3f && m_part < 0.97f)
+            {
+                const int left = static_cast<int>(gone * (1.0 - m_part) / m_part / 60.0 + 1.0);
+                ImGui::TextDisabled("About %d minute%s left. This happens only once.", left, left == 1 ? "" : "s");
+            }
+            else
+                ImGui::TextDisabled("This takes a few minutes and happens only once.");
+        }
+
+    private:
+        std::thread m_thread;
+        std::mutex m_mutex;
+        std::atomic<bool> m_cancel{false}, m_running{false}, m_done{false};
+        float m_part = 0.0f;
+        std::string m_text, m_error;
+        std::chrono::steady_clock::time_point m_begun;
+    };
 }
 
-bool ps2x::launch::showWindow(Game &game)
+bool ps2x::launch::showWindow(Game &game, bool playNow)
 {
     SetTraceLogLevel(LOG_WARNING);
     SetConfigFlags(FLAG_VSYNC_HINT | FLAG_WINDOW_HIDDEN);
@@ -119,15 +197,23 @@ bool ps2x::launch::showWindow(Game &game)
     bool settings = test && std::string(test) == "settings";
     bool play = false, quit = false, focusPlay = true;
     int frames = 0;
+    Build build;
+    bool built = false;
+    auto look = [&]
+    { built = !ps2x::build::needed() || (game.ok && ps2x::build::ready(game.elf)); };
+    look();
+    if (playNow && game.ok && !built)
+        build.start(game.elf);
     auto pick = [&](const std::filesystem::path &path)
     {
-        if (path.empty())
+        if (path.empty() || build.running())
             return;
         Game picked = check(path);
         if (picked.ok)
             rememberGame(path);
         game = picked;
         focusPlay = true;
+        look();
     };
 
     while (!play && !quit && !WindowShouldClose())
@@ -138,6 +224,13 @@ bool ps2x::launch::showWindow(Game &game)
             const std::string first = files.count > 0 ? files.paths[0] : "";
             UnloadDroppedFiles(files);
             pick(std::filesystem::path(std::u8string(first.begin(), first.end())));
+        }
+
+        if (build.takeDone())
+        {
+            built = true;
+            play = true; // Play was what started it
+            break;
         }
 
         BeginDrawing();
@@ -194,12 +287,25 @@ bool ps2x::launch::showWindow(Game &game)
                 ImGui::TextDisabled("Kuzo has no game files in it. It plays the disc you own.");
             }
             ImGui::Dummy(ImVec2(0, 4.0f * scale));
+            ImGui::BeginDisabled(build.running());
             const ImVec2 half((wide.x - 10.0f * scale) * 0.5f, 42.0f * scale);
             if (game.ok ? ImGui::Button("Use another disc image...", half) : goldButton("Pick your disc image...", half))
                 pick(ps2x::host::pickDiscImage());
             ImGui::SameLine(0, 10.0f * scale);
             ImGui::AlignTextToFramePadding();
             ImGui::TextDisabled("or drop the .iso here");
+            ImGui::EndDisabled();
+            ImGui::Dummy(ImVec2(0, 8.0f * scale));
+            if (build.running())
+                build.draw(scale);
+            else if (const std::string problem = build.error(); !problem.empty())
+            {
+                ImGui::PushStyleColor(ImGuiCol_Text, kRed);
+                ImGui::TextWrapped("%s", problem.c_str());
+                ImGui::PopStyleColor();
+            }
+            else if (game.ok && !built)
+                ImGui::TextWrapped("The first time you play, Kuzo builds the game from your disc on this PC. It takes a few minutes.");
 
             ImGui::SetCursorPosY(bottom - (64.0f + 10.0f + 42.0f) * scale);
             ImGui::BeginDisabled(!game.ok);
@@ -208,7 +314,18 @@ bool ps2x::launch::showWindow(Game &game)
                 ImGui::SetKeyboardFocusHere();
                 focusPlay = false;
             }
-            play = goldButton("PLAY", ImVec2(wide.x, 64.0f * scale));
+            if (build.running())
+            {
+                if (ImGui::Button("Cancel", ImVec2(wide.x, 64.0f * scale)))
+                    build.stop();
+            }
+            else if (goldButton(built ? "PLAY" : "BUILD AND PLAY", ImVec2(wide.x, 64.0f * scale)))
+            {
+                if (built)
+                    play = true;
+                else
+                    build.start(game.elf);
+            }
             ImGui::EndDisabled();
             const ImVec2 third((wide.x - 20.0f * scale) / 3.0f, 42.0f * scale);
             settings = ImGui::Button("Settings", third);
@@ -230,6 +347,7 @@ bool ps2x::launch::showWindow(Game &game)
         }
     }
 
+    build.stop();
     UnloadTexture(art);
     rlImGuiShutdown();
     CloseWindow();

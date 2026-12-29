@@ -1,0 +1,8 @@
+#pragma once
+namespace std
+{
+    template <class To, class From>
+    constexpr To bit_cast(const From &from) { return __builtin_bit_cast(To, from); }
+    constexpr int countl_zero(unsigned x) { return x ? __builtin_clz(x) : 32; }
+    constexpr int countl_zero(unsigned long long x) { return x ? __builtin_clzll(x) : 64; }
+}
