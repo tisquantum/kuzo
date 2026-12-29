@@ -8,18 +8,23 @@ Kuzo runs *The Mark of Kri* (PlayStation 2, 2002) on your PC. The game's code is
 native program, with a Vulkan renderer. It's named after Rau's raven, who flies ahead and tells you
 what's around the corner.
 
-You need your own copy of the game. There are no game files here.
+You need your own copy of the game. There are no game files here or in the releases: Kuzo builds the
+game from your disc, on your PC.
 
 ## Play
 
 1. Copy your disc to an `.iso` file. It has to be the USA release, serial **SCUS-97140**.
-2. Start `kuzo.exe` and pick the `.iso`, or drop it on the window.
-3. Press Play.
+2. Download the [latest release](https://github.com/tisquantum/kuzo/releases/latest) and unpack it.
+3. Start `kuzo.exe` and pick the `.iso`, or drop it on the window.
+4. Press Build and Play. The first time, Kuzo translates the game's code from your disc and compiles it.
+   That took under three minutes on an 8-core PC, and takes longer with fewer cores. After that, Play
+   starts the game right away.
 
-There is no release to download yet. Until there is, [build it](#build-it).
+Windows may warn that the program is from an unknown publisher, because it isn't signed.
 
 You need 64-bit Windows 10 (version 1903) or newer, a processor with AVX2, and a graphics card with
-Vulkan 1.2. Kuzo has only been run on Windows.
+Vulkan 1.2. The first build needs 1.5 GB of free disk space for a while, and keeps about 120 MB. Kuzo has
+only been run on Windows.
 
 ## What it does
 
@@ -51,6 +56,7 @@ Saves, settings, screenshots and logs are in `%LOCALAPPDATA%\Kuzo`. With an empt
 | --- | --- |
 | `--iso <file>` or `--game <file or folder>` | Starts that copy right away |
 | `--play` | Starts the copy you used last, without the launcher window |
+| `--prepare` | Only builds the game from the disc, without a window |
 | `--data <folder>` | Keeps saves, settings and everything else there |
 
 [RecompLauncher](https://recomplauncher.com) can set Kuzo up for you: the release has a
@@ -58,41 +64,29 @@ Saves, settings, screenshots and logs are in `%LOCALAPPDATA%\Kuzo`. With an empt
 
 ## Build it
 
-The recompiled game code comes from your disc and isn't in this repository, so building takes your own
-copy. You need Windows, Visual Studio 2022 with C++, CMake 3.21 and Python 3.
+This builds Kuzo itself, not the game: `kuzo.exe` does that from your disc, as in the release. You need
+Windows, Visual Studio 2022 with C++, CMake 3.21 and [LLVM](https://github.com/llvm/llvm-project/releases)
+in its usual place (`C:\Program Files\LLVM`), which is where Kuzo finds Clang.
 
-1. Unpack your disc image to `game/Mark of Kri, The (USA)/`, so that `SCUS_971.40`, `SYSTEM.CNF` and
-   `BARB.WAD` are in it.
-2. Build the recompiler and run it on the game's program:
+```bat
+cmake -S . -B out/build -DCMAKE_BUILD_TYPE=Release
+cmake --build out/build --config Release
+out\build\ps2xRuntime\Release\ps2EntryRunner.exe
+```
 
-   ```bat
-   cmake -S . -B out/build
-   cmake --build out/build --config Release --target ps2_recomp
-   out\build\ps2xRecomp\Release\ps2_recomp.exe games\mark-of-kri\config.toml
-   ```
+`python tools/package.py 0.1.0` packs it as a release zip, with Clang in it. Releases are made by
+[GitHub Actions](.github/workflows/release.yml) from a tag.
 
-3. Copy the generated `.cpp` files from `game/kri/output/` to `ps2xRuntime/src/runner/`, and the generated
-   headers to `ps2xRuntime/include/`.
-4. Configure again and build the game. The first time takes about an hour. The numbers at the end
-   keep it from running out of memory.
-
-   ```bat
-   cmake -S . -B out/build
-   cmake --build out/build --config Release --target ps2EntryRunner -- -m:2 -p:CL_MPCount=2
-   ```
-
-`python tools/package.py 0.1.0` packs the result as a release zip.
-
-`register_functions.cpp` is an empty stand-in in the repository. Run
-`git update-index --skip-worktree ps2xRuntime/src/runner/register_functions.cpp` so that git leaves your
-generated one alone.
+What happens on the first Play: `ps2_recomp` turns the disc's program into C++, Clang compiles that, and
+the result is `build/kuzo_game.dll` next to your saves. See `ps2xRuntime/src/lib/ps2_game_build.cpp`.
 
 ## What's here
 
 | | |
 | --- | --- |
 | `ps2xRecomp`, `ps2xAnalyzer` | The recompiler: PlayStation 2 code to C++ |
-| `ps2xRuntime` | What the game runs on: memory, graphics, input, the launcher |
+| `ps2xRuntime` | What the game runs on: memory, graphics, sound, input, the launcher |
+| `ps2xRuntime/kit` | The headers your PC compiles the game's code with |
 | `ps2xIOP` | The PlayStation 2's second processor |
 | `games/mark-of-kri` | The recompiler's settings for this game, and a list of where its functions are |
 | `docs/art` | Kuzo himself, and the script that draws him |
@@ -102,7 +96,8 @@ generated one alone.
 Kuzo is built on [PS2Recomp](https://github.com/ran-j/PS2Recomp) by ran-j and its contributors. Its own
 documentation is in [docs/PS2RECOMP.md](docs/PS2RECOMP.md). It also uses
 [raylib](https://www.raylib.com), [Dear ImGui](https://github.com/ocornut/imgui),
-[volk](https://github.com/zeux/volk) and [FFmpeg](https://ffmpeg.org).
+[volk](https://github.com/zeux/volk) and [FFmpeg](https://ffmpeg.org). Releases come with
+[Clang](https://clang.llvm.org), which builds the game.
 
 A fan project under the [GPL-3.0](LICENSE). It isn't connected to or endorsed by Sony Interactive
 Entertainment, which owns *The Mark of Kri*.

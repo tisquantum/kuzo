@@ -17,6 +17,12 @@
     "args": ["--iso={input:game}", "--data={data}"],
     "opens": "game"
   },
+  "prepare": {
+    "program": ["kuzo.exe"],
+    "args": ["--prepare", "--iso={input:game}", "--data={data}"],
+    "label": "Building the game from your disc (a few minutes)",
+    "done": ["{data}/build/kuzo_game.dll", "{data}/build/version.txt"]
+  },
   "config": [
     { "id": "main", "format": "ini", "file": [{ "path": "{data}/ps2x_settings.ini" }] }
   ],

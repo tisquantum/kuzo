@@ -1,6 +1,10 @@
 Kuzo is under the GPL-3.0 (LICENSE.md). It uses these, each under its own license in this folder:
 
 raylib, Dear ImGui, rlImGui, volk   built into kuzo.exe
+fmt, toml11, ELFIO, rabbitizer,
+  libdwarf                          built into kit/ps2_recomp.exe
+Clang and LLD 23.1.3 (LLVM)         kit/bin and kit/lib, unchanged files from
+                                    https://github.com/llvm/llvm-project/releases
 FFmpeg 7.1 (LGPL 2.1 or later)      avcodec, avutil, swscale, swresample
 libwebp, libjxl, brotli, zlib       loaded by FFmpeg
 

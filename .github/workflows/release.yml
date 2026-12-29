@@ -1,0 +1,48 @@
+name: release
+
+# A tag like v0.1.0 makes the release. It is built here, from this repository
+# alone: no disc, and so nothing from one, is ever on this machine. Players
+# build the game's code from their own copy.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+env:
+  LLVM_VERSION: "23.1.3"
+  LLVM_SHA256: 7e69dc07a4536b79ff24a651a2611990bf8eaab17ea560f1092707c4f31ba01d
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Build
+        shell: cmd
+        run: |
+          cmake -B build -DCMAKE_BUILD_TYPE=Release -DPS2X_BUILD_ANALYZER=OFF -DPS2X_BUILD_STUDIO=OFF
+          cmake --build build --config Release
+
+      - name: Tests
+        run: .\build\ps2xTest\Release\ps2x_tests.exe
+
+      - name: Get Clang
+        shell: bash
+        run: |
+          file="clang+llvm-$LLVM_VERSION-x86_64-pc-windows-msvc"
+          curl -sSfL -o llvm.tar.zst "https://github.com/llvm/llvm-project/releases/download/llvmorg-$LLVM_VERSION/$file.tar.zst"
+          echo "$LLVM_SHA256  llvm.tar.zst" | sha256sum -c
+          mkdir llvm
+          zstd -dc --long=31 llvm.tar.zst | tar -x -C llvm --strip-components=1 "$file/bin/clang.exe" "$file/bin/lld-link.exe" "$file/lib/clang"
+
+      - name: Package
+        run: python tools/package.py "$("${{ github.ref_name }}".TrimStart('v'))" --build build --llvm llvm
+
+      - name: Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/*.zip --title "Kuzo ${GITHUB_REF_NAME#v}" --notes-file "docs/releases/$GITHUB_REF_NAME.md" --verify-tag
