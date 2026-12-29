@@ -3,9 +3,11 @@ name: release
 # A tag like v0.1.0 makes the release. It is built here, from this repository
 # alone: no disc, and so nothing from one, is ever on this machine. Players
 # build the game's code from their own copy.
+# A push to the branch release-check does everything but publish.
 on:
   push:
     tags: ["v*"]
+    branches: [release-check]
 
 permissions:
   contents: write
@@ -27,7 +29,11 @@ jobs:
           cmake --build build --config Release
 
       - name: Tests
-        run: .\build\ps2xTest\Release\ps2x_tests.exe
+        shell: bash
+        run: |
+          ./build/ps2xTest/Release/ps2x_tests.exe > tests.txt 2>&1 && code=0 || code=$?
+          cat tests.txt
+          [ "$code" = 0 ] || { sed 's/\x1b\[[0-9;]*m//g' tests.txt | grep -aE -A6 '\[Failed\]' | head -9 | sed 's/^/::error::/'; exit "$code"; }
 
       - name: Get Clang
         shell: bash
@@ -39,9 +45,13 @@ jobs:
           zstd -dc --long=31 llvm.tar.zst | tar -x -C llvm --strip-components=1 "$file/bin/clang.exe" "$file/bin/lld-link.exe" "$file/lib/clang"
 
       - name: Package
-        run: python tools/package.py "$("${{ github.ref_name }}".TrimStart('v'))" --build build --llvm llvm
+        shell: bash
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          python tools/package.py "$version" --build build --llvm llvm
 
       - name: Release
+        if: github.ref_type == 'tag'
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
