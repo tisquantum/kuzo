@@ -15,16 +15,22 @@ game from your disc, on your PC.
 
 1. Copy your disc to an `.iso` file. It has to be the USA release, serial **SCUS-97140**.
 2. Download the [latest release](https://github.com/tisquantum/kuzo/releases/latest) and unpack it.
-3. Start `kuzo.exe` and pick the `.iso`, or drop it on the window.
+3. Start `kuzo.exe` (on Linux `kuzo`) and pick the `.iso`, or drop it on the window.
 4. Press Build and Play. The first time, Kuzo translates the game's code from your disc and compiles it.
    That took under three minutes on an 8-core PC, and takes longer with fewer cores. After that, Play
    starts the game right away.
 
 Windows may warn that the program is from an unknown publisher, because it isn't signed.
 
-You need 64-bit Windows 10 (version 1903) or newer, a processor with AVX2, and a graphics card with
-Vulkan 1.2. The first build needs 1.5 GB of free disk space for a while, and keeps about 120 MB. Kuzo has
-only been run on Windows.
+You need a processor with AVX2, a graphics card with Vulkan 1.2, and 64-bit Windows 10 (version 1903) or
+newer, or 64-bit Linux with glibc 2.35 or newer. The first build needs 1.5 GB of free disk space for a
+while, and keeps about 120 MB.
+
+**Linux is new and needs testers.** It uses X11, or XWayland under Wayland, and a Vulkan driver with
+`VK_EXT_fragment_shader_interlock` (Mesa 23.2 or newer, or NVIDIA's). It has been run with Mesa's
+software renderer, but not yet on a real graphics card or a Steam Deck. Please
+[report](https://github.com/tisquantum/kuzo/issues) how it goes, with your distribution, your graphics card
+and the newest file from the `logs` folder.
 
 ## What it does
 
@@ -35,7 +41,7 @@ only been run on Windows.
 - **A modern camera** on the right stick if you want one. Hold L3 and the stick sweeps Rau's
   targeter as it always did.
 - **Controllers.** Every button can be changed. A DualSense gets haptics (over USB), adaptive triggers and
-  the touchpad as a targeter. Button pictures in the game follow the controller you're holding.
+  the touchpad as a targeter; on Linux it only rumbles so far. Button pictures in the game follow the controller you're holding.
 - **Sound** from the game's own sound driver, running on an emulated PlayStation 2 sound chip.
 - **Keyboard and mouse**, full screen, screenshots, pausing when you switch windows, and skipping
   logos and movies.
@@ -49,7 +55,7 @@ only been run on Windows.
 
 ## Where your files go
 
-Saves, settings, screenshots and logs are in `%LOCALAPPDATA%\Kuzo`. With an empty file named
+Saves, settings, screenshots and logs are in `%LOCALAPPDATA%\Kuzo`, or `~/.local/share/kuzo` on Linux. With an empty file named
 `portable.txt` beside `kuzo.exe` they stay in that folder instead.
 
 | Option | |
@@ -64,8 +70,8 @@ Saves, settings, screenshots and logs are in `%LOCALAPPDATA%\Kuzo`. With an empt
 
 ## Build it
 
-This builds Kuzo itself, not the game: `kuzo.exe` does that from your disc, as in the release. You need
-Windows, Visual Studio 2022 with C++, CMake 3.21 and [LLVM](https://github.com/llvm/llvm-project/releases)
+This builds Kuzo itself, not the game: `kuzo.exe` does that from your disc, as in the release. On
+Windows you need Visual Studio 2022 with C++, CMake 3.21 and [LLVM](https://github.com/llvm/llvm-project/releases)
 in its usual place (`C:\Program Files\LLVM`), which is where Kuzo finds Clang.
 
 ```bat
@@ -74,11 +80,20 @@ cmake --build out/build --config Release
 out\build\ps2xRuntime\Release\ps2EntryRunner.exe
 ```
 
-`python tools/package.py 0.1.0` packs it as a release zip, with Clang in it. Releases are made by
+On Linux you need a C++20 compiler, CMake, pkg-config, the development files of FFmpeg, OpenGL and X11
+(libX11, libXrandr, libXinerama, libXcursor, libXi), and `clang` and `ld.lld` in your `PATH` for building the game.
+
+```sh
+cmake -S . -B out/build -DCMAKE_BUILD_TYPE=Release
+cmake --build out/build -j
+out/build/ps2xRuntime/ps2EntryRunner
+```
+
+`python tools/package.py 0.2.0` packs it as a release, with Clang in it. Releases are made by
 [GitHub Actions](.github/workflows/release.yml) from a tag.
 
 What happens on the first Play: `ps2_recomp` turns the disc's program into C++, Clang compiles that, and
-the result is `build/kuzo_game.dll` next to your saves. See `ps2xRuntime/src/lib/ps2_game_build.cpp`.
+the result is `build/kuzo_game.dll` (`.so` on Linux) next to your saves. See `ps2xRuntime/src/lib/ps2_game_build.cpp`.
 
 ## What's here
 
