@@ -1,6 +1,9 @@
 #include <algorithm>
 #include <cctype>
 
+#include "runtime/ps2_disc.h"
+#include "runtime/ps2_prompts.h"
+
 namespace
 {
     constexpr uint32_t kCdSectorSize = 2048;
@@ -12,6 +15,7 @@ namespace
         uint32_t sizeBytes = 0;
         uint32_t baseLbn = 0;
         uint32_t sectors = 0;
+        uint64_t hostOffset = 0; // of the file in hostPath (a disc image)
     };
 
     std::unordered_map<std::string, CdFileEntry> g_cdFilesByKey;
@@ -39,24 +43,29 @@ namespace
 
     std::string stripIsoVersionSuffix(std::string value)
     {
-        const std::size_t semicolon = value.find(';');
-        if (semicolon == std::string::npos)
+        // Some titles append ";1" to a path that already has one, so peel every
+        // trailing numeric version instead of stopping at the first semicolon.
+        while (!value.empty())
         {
-            return value;
-        }
-
-        bool numericSuffix = semicolon + 1 < value.size();
-        for (std::size_t i = semicolon + 1; i < value.size(); ++i)
-        {
-            if (!std::isdigit(static_cast<unsigned char>(value[i])))
+            const std::size_t semicolon = value.rfind(';');
+            if (semicolon == std::string::npos || semicolon + 1 >= value.size())
             {
-                numericSuffix = false;
                 break;
             }
-        }
 
-        if (numericSuffix)
-        {
+            bool numericSuffix = true;
+            for (std::size_t i = semicolon + 1; i < value.size(); ++i)
+            {
+                if (!std::isdigit(static_cast<unsigned char>(value[i])))
+                {
+                    numericSuffix = false;
+                    break;
+                }
+            }
+            if (!numericSuffix)
+            {
+                break;
+            }
             value.erase(semicolon);
         }
         return value;
@@ -339,6 +348,22 @@ namespace
             return true;
         }
 
+        if (ps2x::disc::isOpen())
+        {
+            // The file's real place on the disc.
+            const ps2x::disc::File *file = ps2x::disc::find(key);
+            if (!file)
+            {
+                g_lastCdError = -1;
+                return false;
+            }
+            entryOut = {ps2x::disc::image(), file->size, file->sector, sectorsForBytes(file->size),
+                        static_cast<uint64_t>(file->sector) * kCdSectorSize};
+            g_cdFilesByKey.emplace(key, entryOut);
+            g_lastCdError = 0;
+            return true;
+        }
+
         const std::filesystem::path root = getCdRootPath();
         std::filesystem::path path = cdHostPath(ps2Path);
         std::error_code ec;
@@ -428,6 +453,7 @@ namespace
         }
 
         file.read(reinterpret_cast<char *>(dst), static_cast<std::streamsize>(byteCount));
+        ps2x::prompts::onRead(path, offsetBytes, dst, byteCount);
         g_lastCdError = 0;
         return true;
     }
@@ -444,7 +470,7 @@ namespace
 
             const uint64_t relativeLbn = static_cast<uint64_t>(lbn - entry.baseLbn);
             const uint64_t offset = relativeLbn * kCdSectorSize;
-            return readHostRange(entry.hostPath, offset, dst, byteCount);
+            return readHostRange(entry.hostPath, entry.hostOffset + offset, dst, byteCount);
         }
 
         const std::filesystem::path cdImage = getCdImagePath();
@@ -799,7 +825,19 @@ namespace
 
         uint64_t nextU64()
         {
-            // O32 ABI aligns 64-bit variadic values on even 32-bit slots.
+            if (m_slotIndex < 8u)
+            {
+                // EE argument registers are 64 bits wide, and this runtime's
+                // vararg window already treats a0-a3/t0-t3 as eight registers.
+                // A double or long long occupies one of those registers. The
+                // next register is the next argument, not the high half.
+                const uint64_t value = getRegU64(m_ctx, 4 + static_cast<int>(m_slotIndex));
+                ++m_slotIndex;
+                return value;
+            }
+
+            // Words past the eighth argument live on the stack. A 64-bit
+            // value is 8-byte aligned and consumes two little-endian words.
             if ((m_slotIndex & 1u) != 0u)
             {
                 ++m_slotIndex;
@@ -1571,6 +1609,11 @@ namespace
         GsClearMem clear1;
     };
 
+    static_assert(offsetof(GsDBuffMem, giftag0) == 0x50 && offsetof(GsDBuffMem, giftag1) == 0x140,
+                  "sceGsSwapDBuff sends the draw packets at these libgraph offsets");
+    static_assert(offsetof(GsDBuffDcMem, giftag0) == 0x50 && offsetof(GsDBuffDcMem, giftag1) == 0x1C0,
+                  "sceGsSwapDBuffDc sends the draw packets at these libgraph offsets");
+
     struct GsImageMem
     {
         uint16_t x;
@@ -1878,24 +1921,66 @@ namespace
     {
         if (!runtime || !runtime->syncCoreSubsystems())
             return;
-        auto &regs = runtime->memory().gs();
-        regs.pmode = env.pmode;
-        regs.smode2 = env.smode2;
-        regs.dispfb1 = env.dispfb;
-        regs.display1 = env.display;
-        regs.dispfb2 = env.dispfb;
-        regs.display2 = env.display;
-        regs.bgcolor = env.bgcolor;
+        // Through the privileged register writes so they stay in order with
+        // queued GS work (and DISPFB1 latches the presented buffer).
+        PS2Memory &memory = runtime->memory();
+        memory.write64(0x12000000u, env.pmode);
+        memory.write64(0x12000020u, env.smode2);
+        memory.write64(0x12000070u, env.dispfb);
+        memory.write64(0x12000080u, env.display);
+        memory.write64(0x12000090u, env.dispfb);
+        memory.write64(0x120000A0u, env.display);
+        memory.write64(0x120000E0u, env.bgcolor);
     }
 
     static void applyGsRegPairs(PS2Runtime *runtime, const GsRegPairMem *pairs, size_t pairCount)
     {
         if (!runtime || !pairs || !runtime->syncCoreSubsystems())
             return;
+        if (pairCount != 0u && pairCount < 0x8000u)
+        {
+            // As one A+D packet behind any queued GS work.
+            std::vector<uint8_t> packet((pairCount + 1u) * 16u);
+            const uint64_t tag[2] = {static_cast<uint64_t>(pairCount) | (1ull << 15) | (1ull << 60), 0xEull};
+            std::memcpy(packet.data(), tag, sizeof(tag));
+            for (size_t i = 0; i < pairCount; ++i)
+            {
+                const uint64_t qword[2] = {pairs[i].value, pairs[i].reg & 0xFFu};
+                std::memcpy(packet.data() + (i + 1u) * 16u, qword, sizeof(qword));
+            }
+            if (runtime->memory().queueGifPacket(packet.data(), static_cast<uint32_t>(packet.size())))
+                return;
+        }
         for (size_t i = 0; i < pairCount; ++i)
         {
             runtime->gs().writeRegister(static_cast<uint8_t>(pairs[i].reg & 0xFFu), pairs[i].value);
         }
+    }
+
+    // libgraph's sceGsPutDrawEnv DMAs the GIFtag plus NLOOP qwords over PATH3, so the
+    // tag decides whether trailing packets such as the per-swap clear sprite are sent.
+    static bool sendGsDrawEnvPacket(uint8_t *rdram, PS2Runtime *runtime, uint32_t giftagAddr)
+    {
+        if (!runtime || !runtime->syncCoreSubsystems())
+            return false;
+
+        uint32_t offset = 0u;
+        bool scratch = false;
+        const uint8_t *ptr = getConstMemPtr(rdram, giftagAddr);
+        if (!ptr || !ps2ResolveGuestPointer(giftagAddr, offset, scratch))
+            return false;
+
+        uint64_t tag = 0u;
+        std::memcpy(&tag, ptr, sizeof(tag));
+        const uint32_t sizeBytes = (static_cast<uint32_t>(tag & 0x7FFFu) + 1u) * 16u;
+        const uint32_t limit = scratch ? PS2_SCRATCHPAD_SIZE : PS2_RAM_SIZE;
+        if (offset > limit || sizeBytes > limit - offset)
+            return false;
+
+        runtime->memory().processPendingTransfers();
+        if (!runtime->memory().queueGifPacket(ptr, sizeBytes))
+            runtime->gs().processGIFPacket(ptr, sizeBytes);
+        return true;
     }
 
     static void seedGsDrawEnv1(GsDrawEnv1Mem &env,

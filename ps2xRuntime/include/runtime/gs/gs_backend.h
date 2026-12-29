@@ -22,7 +22,14 @@ public:
     virtual void Flush() = 0;
     virtual void TextureFlush() = 0;
     virtual void Sync(GSSyncReason reason) = 0;
+    // Block until previously submitted draws have finished. The CPU backend
+    // has already finished them.
+    virtual void WaitIdle() {}
     virtual PresentationFrame Present(const GSPresentationRequest &request) = 0;
+    // The frame shown from DISPFB1 = fbp is complete at this point of the
+    // command stream (frame pipelining: the window presents this buffer, not
+    // one the GS is still drawing).
+    virtual void LatchPresent(uint32_t /*fbp*/) {}
 
     virtual bool ClearFramebuffer(const GSContext &context, uint32_t rgba) = 0;
     virtual uint32_t ConsumeLocalToHostBytes(uint8_t *dst, uint32_t maxBytes) = 0;

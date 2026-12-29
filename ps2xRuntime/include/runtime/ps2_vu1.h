@@ -6,6 +6,7 @@
 
 class GS;
 class PS2Memory;
+struct VuWorldStrip;
 
 struct VU1State
 {
@@ -193,7 +194,10 @@ private:
 
     static constexpr uint32_t kFmacLatency = 4u;
     static constexpr uint32_t kAccForwardLatency = 1u;
-    static constexpr uint32_t kMaxFlagEntries = 8u;
+    // Native blocks queue every CLIP at once, so this has to cover a whole
+    // block plus anything still retiring. Eight was the hardware depth and
+    // overflow aborted the program.
+    static constexpr uint32_t kMaxFlagEntries = 32u;
     static constexpr uint32_t kMaxPendingStores = 8u;
     static constexpr uint32_t kMaxPendingVfWrites = 16u;
     static constexpr uint32_t kMaxPendingViWrites = 8u;
@@ -203,11 +207,14 @@ private:
     Unit m_unit;
     VU1State m_state;
     std::array<DecodedInstructionPair, kMaxDecodedPairs> m_decodedCodeCache{};
+    // Code generation each pair was decoded at; a pair is re-decoded on use.
+    std::array<uint64_t, kMaxDecodedPairs> m_decodedGeneration{};
     const uint8_t *m_cachedVuCode = nullptr;
     const PS2Memory *m_cachedMemory = nullptr;
     uint32_t m_cachedCodeSize = 0;
     uint64_t m_cachedCodeGeneration = 0;
     bool m_decodedCodeCacheValid = false;
+    DecodedInstructionPair m_uncachedDecoded{};
 
     std::array<FlagPipelineEntry, kMaxFlagEntries> m_flagPipeline{};
     ScalarPipelineEntry m_fdiv{};
@@ -225,6 +232,8 @@ private:
     std::array<uint64_t, 4> m_accLatestWrite{};
 
     uint64_t m_cycle = 0;
+    // Earliest readyCycle among queued pipeline entries; commitReadyPipelines is a no-op before it.
+    uint64_t m_nextCommitCycle = UINT64_MAX;
     uint64_t m_nextWriteSequence = 0;
     uint64_t m_efuResourceReady = 0;
     uint32_t m_workingClip = 0;
@@ -239,6 +248,20 @@ private:
     bool m_stopRequested = false;
     bool m_pendingHaltD = false;
     bool m_pendingHaltT = false;
+    // PS2X_VU1_PROG_STATS: program the current run belongs to (set by execute).
+    uint32_t m_programStart = 0;
+    // Native world-strip program (ps2_vu1_hle.cpp).
+    uint64_t m_hleCheckedGeneration = ~0ull;
+    bool m_hleWorldMatches = false;
+    bool m_hleVerifyPending = false;
+    const VuWorldStrip *m_hleVerifyStrip = nullptr;
+    bool tryNativeProgram(uint8_t *vuCode, uint32_t codeSize, uint8_t *vuData, uint32_t dataSize, GS &gs,
+                          PS2Memory *memory);
+    bool computeWorldStrip(const uint8_t *vuData, VuWorldStrip &strip, uint32_t &reason) const;
+    void checkNativeProgram(const uint8_t *vuData);
+    uint64_t m_programKey = 0;
+    uint64_t m_programKeyGeneration = ~0ull;
+    uint32_t m_programKeyStart = ~0u;
 
     void run(uint8_t *vuCode, uint32_t codeSize,
              uint8_t *vuData, uint32_t dataSize,
@@ -250,7 +273,7 @@ private:
     static void addVfWrite(InstructionUsage &usage, uint8_t reg, uint8_t lanes);
     static uint8_t vfReadLanes(const InstructionUsage &usage, uint8_t reg);
     DecodedInstructionPair decodeInstructionPair(const uint8_t *vuCode, uint32_t pc) const;
-    DecodedInstructionPair getDecodedInstructionPairForPc(const uint8_t *vuCode, uint32_t codeSize, PS2Memory *memory, uint32_t pc);
+    const DecodedInstructionPair &getDecodedInstructionPairForPc(const uint8_t *vuCode, uint32_t codeSize, PS2Memory *memory, uint32_t pc);
     void rebuildDecodedCodeCache(const uint8_t *vuCode, uint32_t codeSize, const PS2Memory *memory, uint64_t generation);
 
     void execUpper(uint32_t instr);
@@ -277,11 +300,18 @@ private:
     void startXgkick(uint32_t qwordAddress);
 
     void resetScheduler();
+    void notePipelineReady(uint64_t readyCycle)
+    {
+        if (readyCycle < m_nextCommitCycle)
+            m_nextCommitCycle = readyCycle;
+    }
     void commitReadyPipelines();
     void advanceOneCycle();
     void advanceTo(uint64_t targetCycle);
     void flushPipelines();
+    void drainXgkick();
     void progressXgkick();
+    static uint32_t syncNativeKick(void *context, uint32_t cycles, uint32_t kickAddr, uint32_t kickAt);
     void finishXgkick();
     uint64_t calculatePairReadyCycle(const DecodedInstructionPair &decoded) const;
     void markPairWrites(const DecodedInstructionPair &decoded);

@@ -1,13 +1,26 @@
 #include "runtime/ee_scheduler.h"
 
 #include "ps2_log.h"
+#include "ps2_profiler.h"
 #include "ps2_runtime_macros.h"
 
 #include <algorithm>
+#include <atomic>
+#include <cstdlib>
 #include <cassert>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <timeapi.h>
+#pragma comment(lib, "winmm.lib")
+#endif
 
 namespace
 {
@@ -31,7 +44,6 @@ namespace
     constexpr uint32_t WEF_OR = 0x01u;
     constexpr uint32_t WEF_CLEAR = 0x10u;
     constexpr uint32_t WEF_CLEAR_ALL = 0x20u;
-    constexpr auto kVBlankPeriod = std::chrono::microseconds(16667);
     constexpr auto kVBlankDuration = std::chrono::microseconds(500);
     constexpr uint64_t kAlarmTickMicroseconds = 64u;
     constexpr uint32_t kDebugPublishDispatchInterval = 4096u;
@@ -50,7 +62,55 @@ namespace
         return std::chrono::seconds(wholeSeconds) + std::chrono::nanoseconds(remainingNanoseconds);
     }
 
-    constexpr uint64_t kVBlankPeriodCycles = microsecondsToEeCycles(16667u);
+    // Host time the VBlank being processed was due (EE thread only).
+    std::chrono::steady_clock::time_point g_vblankDue{};
+
+    // Condition variables wake up to a millisecond or two late on Windows,
+    // which turned a 120 fps cap into 110. Sleep until just before the
+    // deadline and spin the rest. ready runs with the lock held, poll without.
+    template <typename Ready, typename Poll>
+    bool waitPrecisely(std::condition_variable &cv, std::unique_lock<std::mutex> &lock,
+                       std::chrono::steady_clock::time_point deadline, Ready ready, Poll poll)
+    {
+        constexpr auto kSpin = std::chrono::microseconds(1500);
+#ifdef _WIN32
+        static const bool fineTimer = timeBeginPeriod(1u) == TIMERR_NOERROR;
+        (void)fineTimer;
+#endif
+        if (deadline - std::chrono::steady_clock::now() > kSpin && cv.wait_until(lock, deadline - kSpin, ready))
+            return true;
+        if (ready())
+            return true;
+        lock.unlock();
+        const uint64_t spinStart = __rdtsc();
+        while (!poll() && std::chrono::steady_clock::now() < deadline)
+        {
+            for (int i = 0; i < 16; ++i)
+                _mm_pause();
+        }
+        ps2xperf::addSpin(__rdtsc() - spinStart);
+        lock.lock();
+        return ready();
+    }
+
+    // VBlank period. NTSC is 60 Hz; PS2X_VBLANK_HZ or ps2xSetVBlankHz change
+    // it. A game that waits for one vblank per frame then runs at that rate.
+    std::atomic<uint32_t> g_vblankPeriodUs{[]()
+    {
+        const char *value = std::getenv("PS2X_VBLANK_HZ");
+        const double hz = value ? std::atof(value) : 0.0;
+        return hz >= 30.0 && hz <= 1000.0 ? static_cast<uint32_t>(1000000.0 / hz + 0.5) : 16667u;
+    }()};
+
+    std::chrono::microseconds vblankPeriod()
+    {
+        return std::chrono::microseconds(g_vblankPeriodUs.load(std::memory_order_relaxed));
+    }
+
+    uint64_t vblankPeriodCycles()
+    {
+        return microsecondsToEeCycles(g_vblankPeriodUs.load(std::memory_order_relaxed));
+    }
     constexpr uint64_t kVBlankDurationCycles = microsecondsToEeCycles(500u);
     constexpr uint64_t kAlarmTickCycles = microsecondsToEeCycles(kAlarmTickMicroseconds);
 
@@ -106,6 +166,7 @@ void EeScheduler::reset(uint8_t *rdram, const R5900Context &mainContext)
     m_dmacTailOrder = 1000;
     m_enabledIntcMask = 0xFFFFFFFFu;
     m_enabledDmacMask = 0xFFFFFFFFu;
+    m_latchedDmacMask = 0u;
     m_currentThreadId = 0;
     m_rescheduleRequested = false;
     m_timeSliceExpired = false;
@@ -119,6 +180,7 @@ void EeScheduler::reset(uint8_t *rdram, const R5900Context &mainContext)
     {
         std::lock_guard lock(m_eventMutex);
         m_events.clear();
+        m_eventCount.store(0u, std::memory_order_seq_cst);
         m_deadlines.clear();
         m_pendingInvocations.clear();
     }
@@ -130,6 +192,8 @@ void EeScheduler::reset(uint8_t *rdram, const R5900Context &mainContext)
     m_gsVSyncCallback = 0;
     m_gsVSyncCallbackGp = 0;
     m_gsVSyncCallbackSp = 0;
+    m_invocationStackTops.clear();
+    m_runtime.resetAsyncCallbackStacks();
     m_runtime.memory().gs().vsyncTick.store(0u, std::memory_order_release);
     m_runtime.memory().resetEeTimers();
 
@@ -146,8 +210,8 @@ void EeScheduler::reset(uint8_t *rdram, const R5900Context &mainContext)
     main.status = EeThreadStatus::Ready;
     m_threads.emplace(main.id, std::move(main));
     m_readyQueues[0].push_back(kMainThreadId);
-    scheduleEvent(m_eeCycle + kVBlankPeriodCycles,
-                  std::chrono::steady_clock::now() + kVBlankPeriod,
+    scheduleEvent(m_eeCycle + vblankPeriodCycles(),
+                  std::chrono::steady_clock::now() + vblankPeriod(),
                   EeEvent{EeEventType::VBlankStart, 0, 0});
     publishSnapshot();
 }
@@ -244,6 +308,7 @@ void EeScheduler::run()
                     {
                     }
                 }
+                releaseInvocationStackAtDepth(*running, running->invocations.size());
                 continue;
             }
             makeDormant(*running);
@@ -349,18 +414,53 @@ void EeScheduler::postEvent(EeEvent event)
     {
         std::lock_guard lock(m_eventMutex);
         m_events.push_back(event);
-        m_checkpointPending.store(true, std::memory_order_release);
+        m_eventCount.fetch_add(1u, std::memory_order_seq_cst);
+        m_checkpointPending.store(true, std::memory_order_seq_cst);
     }
     m_eventCv.notify_one();
 }
 
+// See armVBlankWait. EE cycles are credited for the host time since the last
+// waited vblank, so the IOP (sound) and the timers keep real time; before, the
+// guest spun through them.
+void EeScheduler::pullVBlank() noexcept
+{
+    m_vblankWaitPc = nullptr;
+    uint64_t credit = 0u;
+    {
+        std::lock_guard lock(m_eventMutex);
+        const auto item = std::find_if(m_deadlines.begin(), m_deadlines.end(), [](const ScheduledEvent &e)
+                                       { return e.event.type == EeEventType::VBlankStart; });
+        if (item == m_deadlines.end())
+            return;
+        const auto now = std::chrono::steady_clock::now();
+        if (m_lastWaitedVblank != std::chrono::steady_clock::time_point{})
+        {
+            const auto target = std::max(now, m_lastWaitedVblank + vblankPeriod());
+            const auto span = std::min<std::chrono::nanoseconds>(target - m_lastWaitedVblank, std::chrono::milliseconds(100));
+            const uint64_t reach = m_lastWaitedVblankCycle +
+                                   static_cast<uint64_t>(span.count()) * (kEeClockHz / 1000u) / 1000000u;
+            credit = reach > m_eeCycle ? reach - m_eeCycle : 0u;
+            item->hostDeadline = target;
+            item->deadlineCycle = m_eeCycle + credit;
+        }
+        m_vblankPulled = true;
+        updateNextDeadline();
+    }
+    if (credit != 0u)
+        accountCycles(static_cast<uint32_t>(credit));
+}
+
 bool EeScheduler::checkpointDue(uint32_t cycles) noexcept
 {
+    if (m_vblankWaitPc != nullptr && *m_vblankWaitPc == m_vblankWaitLoop)
+        pullVBlank();
     accountCycles(cycles);
 
     if (m_checkpointPending.load(std::memory_order_acquire) ||
         m_stopRequested.load(std::memory_order_acquire))
     {
+        ++m_unwindSerial;
         return true;
     }
 
@@ -368,6 +468,7 @@ bool EeScheduler::checkpointDue(uint32_t cycles) noexcept
     if (nextEventCycle != 0u && m_eeCycle >= nextEventCycle)
     {
         m_checkpointPending.store(true, std::memory_order_release);
+        ++m_unwindSerial;
         return true;
     }
 
@@ -381,6 +482,7 @@ bool EeScheduler::checkpointDue(uint32_t cycles) noexcept
     {
         m_rescheduleRequested = true;
         m_timeSliceExpired = true;
+        ++m_unwindSerial;
         return true;
     }
 
@@ -392,8 +494,16 @@ void EeScheduler::accountCycles(uint32_t cycles) noexcept
 {
     const uint64_t elapsed = std::max<uint64_t>(1u, cycles);
     m_eeCycle += elapsed;
-    m_pendingEeTimerInterrupts |= m_runtime.memory().advanceEeTimers(elapsed);
-    m_runtime.advanceIopEeCycles(elapsed);
+    // Every guest call and loop lands here with a few cycles. The timers and
+    // the IOP get them in batches (128 cycles, 0.4 us of guest time).
+    static uint64_t s_batched = 0u; // EE thread only
+    s_batched += elapsed;
+    if (s_batched < 128u)
+        return;
+    const uint64_t batch = s_batched;
+    s_batched = 0u;
+    m_pendingEeTimerInterrupts |= m_runtime.memory().advanceEeTimers(batch);
+    m_runtime.advanceIopEeCycles(batch);
     if (m_pendingEeTimerInterrupts != 0u)
     {
         m_checkpointPending.store(true, std::memory_order_release);
@@ -1154,6 +1264,19 @@ bool EeScheduler::hasInvocation(GuestInvocationKind kind, uint64_t tag) const
                        });
 }
 
+void EeScheduler::releaseInvocationStackAtDepth(const GuestThread &thread, size_t depth)
+{
+    const uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(thread.id)) << 32u) |
+                         static_cast<uint32_t>(depth);
+    const auto it = m_invocationStackTops.find(key);
+    if (it == m_invocationStackTops.end())
+    {
+        return;
+    }
+    m_runtime.releaseAsyncCallbackStack(it->second);
+    m_invocationStackTops.erase(it);
+}
+
 uint32_t EeScheduler::invocationStackTop()
 {
     assertExecutor();
@@ -1248,6 +1371,19 @@ int EeScheduler::setIrqCauseEnabled(bool dmac, uint32_t cause, bool enabled)
         {
             mask &= ~(1u << cause);
         }
+
+        // A channel that finished while masked still has its D_STAT bit set, so
+        // unmasking it raises the interrupt, unless the game acknowledged it first.
+        const uint32_t bit = 1u << cause;
+        if (dmac && enabled && (m_latchedDmacMask & bit) != 0u)
+        {
+            m_latchedDmacMask &= ~bit;
+            const uint32_t dstat = m_runtime.memory().readIORegister(0x1000E010u);
+            if (cause < 10u && (dstat & bit) != 0u)
+            {
+                dispatchIrq(true, cause);
+            }
+        }
     }
     return KE_OK;
 }
@@ -1258,6 +1394,10 @@ void EeScheduler::dispatchIrq(bool dmac, uint32_t cause)
     const uint32_t mask = dmac ? m_enabledDmacMask : m_enabledIntcMask;
     if (cause < 32u && (mask & (1u << cause)) == 0u)
     {
+        if (dmac)
+        {
+            m_latchedDmacMask |= 1u << cause;
+        }
         return;
     }
     const auto &handlers = dmac ? m_dmacHandlers : m_intcHandlers;
@@ -1490,6 +1630,22 @@ void EeScheduler::publishSnapshot()
     next.sliceEndCycle = m_sliceEndCycle;
     next.nextEventCycle = m_nextDeadlineCycle.load(std::memory_order_acquire);
     next.runningThreadId = m_currentThreadId;
+    next.enabledDmacMask = m_enabledDmacMask;
+    next.latchedDmacMask = m_latchedDmacMask;
+    next.pendingInvocations = m_pendingInvocations.size();
+    {
+        const auto &io = m_runtime.memory().m_ioRegisters;
+        auto peek = [&io](uint32_t address) -> uint32_t
+        {
+            const auto it = io.find(address);
+            return it != io.end() ? it->second : 0u;
+        };
+        next.dctrl = peek(0x1000E000u);
+        next.dstat = peek(0x1000E010u);
+        next.vif1Chcr = peek(0x10009000u);
+        next.vif1Tadr = peek(0x10009030u);
+        next.vif1Qwc = peek(0x10009020u);
+    }
     next.threads.reserve(m_threads.size());
     for (const auto &[id, item] : m_threads)
     {
@@ -1647,7 +1803,11 @@ void EeScheduler::makeDormant(GuestThread &item)
     item.resumeCompletion = {};
     item.suspendCount = 0;
     item.wakeupCount = 0;
-    item.invocations.clear();
+    while (!item.invocations.empty())
+    {
+        item.invocations.pop_back();
+        releaseInvocationStackAtDepth(item, item.invocations.size());
+    }
 }
 
 void EeScheduler::removeFromWaitObject(GuestThread &item)
@@ -1753,28 +1913,49 @@ void EeScheduler::processPendingEvents()
             dispatchIrq(false, 9u + timer);
         }
     }
-    std::deque<EeEvent> pending;
+    // Called twice per guest slice, hundreds of thousands of times a second;
+    // the deque is only built when there are events (a 16-byte allocation
+    // per call otherwise).
+    if (m_eventCount.load(std::memory_order_acquire) != 0u)
     {
-        std::lock_guard lock(m_eventMutex);
-        pending.swap(m_events);
-    }
-    for (const EeEvent &event : pending)
-    {
-        processEvent(event);
+        std::deque<EeEvent> pending;
+        {
+            std::lock_guard lock(m_eventMutex);
+            pending.swap(m_events);
+            m_eventCount.store(0u, std::memory_order_seq_cst);
+        }
+        for (const EeEvent &event : pending)
+        {
+            processEvent(event);
+        }
     }
 
+    // Without m_eventMutex: a poster bumps m_eventCount before it sets the
+    // flag, so if this store lands after the poster's, the second look sees
+    // its event and sets the flag again.
+    const auto workPending = [this]
     {
-        std::lock_guard lock(m_eventMutex);
-        const uint64_t nextEventCycle = m_nextDeadlineCycle.load(std::memory_order_acquire);
+        const uint64_t nextEventCycle = m_nextDeadlineCycle.load(std::memory_order_seq_cst);
         const bool cycleEventDue = nextEventCycle != 0u && m_eeCycle >= nextEventCycle;
-        const bool pendingWork = !m_events.empty() || cycleEventDue || m_stopRequested.load(std::memory_order_acquire);
-        m_checkpointPending.store(pendingWork, std::memory_order_release);
-    }
+        return m_eventCount.load(std::memory_order_seq_cst) != 0u || cycleEventDue ||
+               m_stopRequested.load(std::memory_order_seq_cst);
+    };
+    const bool pendingWork = workPending();
+    m_checkpointPending.store(pendingWork, std::memory_order_seq_cst);
+    if (!pendingWork && workPending())
+        m_checkpointPending.store(true, std::memory_order_seq_cst);
     applyPendingPreemption();
 }
 
 void EeScheduler::processDueDeadlines()
 {
+    // Nothing is due by cycle count: the scan below would find nothing, so
+    // skip its lock and clock read.
+    {
+        const uint64_t next = m_nextDeadlineCycle.load(std::memory_order_acquire);
+        if (next == 0u || m_eeCycle < next)
+            return;
+    }
     for (;;)
     {
         std::vector<ScheduledEvent> due;
@@ -1800,9 +1981,11 @@ void EeScheduler::processDueDeadlines()
 
             if (now < pacingDeadline)
             {
-                m_eventCv.wait_until(lock, pacingDeadline, [this]()
-                                     { return !m_events.empty() ||
-                                              m_stopRequested.load(std::memory_order_acquire); });
+                waitPrecisely(m_eventCv, lock, pacingDeadline, [this]()
+                              { return !m_events.empty() || m_stopRequested.load(std::memory_order_acquire); },
+                              [this]()
+                              { return m_eventCount.load(std::memory_order_acquire) != 0u ||
+                                       m_stopRequested.load(std::memory_order_acquire); });
                 if (!m_events.empty() || m_stopRequested.load(std::memory_order_acquire))
                 {
                     updateNextDeadline();
@@ -1847,11 +2030,12 @@ void EeScheduler::processDueDeadlines()
         {
             if (scheduled.event.type == EeEventType::VBlankStart)
             {
+                g_vblankDue = scheduled.hostDeadline;
                 scheduleEvent(scheduled.deadlineCycle + kVBlankDurationCycles,
                               scheduled.hostDeadline + kVBlankDuration,
                               EeEvent{EeEventType::VBlankEnd, 0, m_vsyncTick + 1u});
-                scheduleEvent(scheduled.deadlineCycle + kVBlankPeriodCycles,
-                              scheduled.hostDeadline + kVBlankPeriod,
+                scheduleEvent(scheduled.deadlineCycle + vblankPeriodCycles(),
+                              scheduled.hostDeadline + vblankPeriod(),
                               EeEvent{EeEventType::VBlankStart, 0, 0});
             }
             processEvent(scheduled.event);
@@ -1868,6 +2052,17 @@ void EeScheduler::processEvent(const EeEvent &event)
         break;
     case EeEventType::VBlankStart:
         ++m_vsyncTick;
+        if (m_vblankPulled)
+        {
+            m_vblankPulled = false;
+        {
+            // From the moment it was due: timing the next frame from a late
+            // wake-up adds the delay to every frame.
+            const auto now = std::chrono::steady_clock::now();
+            m_lastWaitedVblank = now - g_vblankDue < std::chrono::milliseconds(1) && now >= g_vblankDue ? g_vblankDue : now;
+        }
+            m_lastWaitedVblankCycle = m_eeCycle;
+        }
         m_runtime.memory().gs().vsyncTick.store(m_vsyncTick, std::memory_order_release);
         if ((m_vsyncTick & 1u) != 0u)
         {
@@ -2036,9 +2231,11 @@ void EeScheduler::waitForEvent()
         }
     }
 
-    const bool signaled = m_eventCv.wait_until(lock, hostDeadline, [this]()
-                                               { return !m_events.empty() ||
-                                                        m_stopRequested.load(std::memory_order_acquire); });
+    const bool signaled = waitPrecisely(m_eventCv, lock, hostDeadline, [this]()
+                                        { return !m_events.empty() || m_stopRequested.load(std::memory_order_acquire); },
+                                        [this]()
+                                        { return m_eventCount.load(std::memory_order_acquire) != 0u ||
+                                                 m_stopRequested.load(std::memory_order_acquire); });
     if (!signaled)
     {
         const uint64_t elapsed = deadlineCycle > m_eeCycle ? deadlineCycle - m_eeCycle : 0u;
@@ -2143,4 +2340,16 @@ void EeScheduler::publishIdleDebugContext()
     {
         publishDebugContext(selected->activeContext());
     }
+}
+
+// Changes the vblank rate from the next vblank on (game hooks, see main.cpp).
+void ps2xSetVBlankHz(double hz)
+{
+    if (hz >= 30.0 && hz <= 1000.0)
+        g_vblankPeriodUs.store(static_cast<uint32_t>(1000000.0 / hz + 0.5), std::memory_order_relaxed);
+}
+
+double ps2xVBlankHz()
+{
+    return 1000000.0 / static_cast<double>(g_vblankPeriodUs.load(std::memory_order_relaxed));
 }

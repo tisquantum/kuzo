@@ -103,6 +103,8 @@ public:
     ~GS() = default;
 
     void init(uint8_t *vram, uint32_t vramSize, struct GSRegisters *privRegs = nullptr);
+    // Frame pipelining: the GS stage applied a DISPFB1 write (see LatchPresent).
+    void latchPresent(uint32_t fbp);
     void reset();
     void setRasterBackend(std::unique_ptr<GSRasterBackend> backend);
 
@@ -173,6 +175,8 @@ private:
     GSPrimitiveBatch buildDrawBatch(int vertexCount) const;
     void updatePreferredDisplaySourceForDraw(const GSPrimitiveBatch &batch);
     GSPresentationRequest buildPresentationRequestUnlocked() const;
+    void noteGsIdleWait(uint64_t csrBits);
+    void flushGsIdleWait();
 
 
     GSContext &activeContext();
@@ -242,6 +246,9 @@ private:
     bool m_debugHistoryPaused = true;
 
     std::unique_ptr<GSRasterBackend> m_backend;
+    bool m_deferGsIdle = false;
+    bool m_gsIdleWait = false;
+    uint64_t m_gsIdleBits = 0;
 };
 
 #endif

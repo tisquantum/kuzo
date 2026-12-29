@@ -197,6 +197,24 @@ namespace ps2recomp
         os << "Unhandled instructions: " << m_counters.unhandledInstructions << std::endl;
         os << "Correctness-critical guest fallbacks: " << m_counters.correctnessCriticalGuestFallbacks
            << ", failures: " << m_counters.correctnessCriticalFailures << std::endl;
+        if (m_counters.functionsProcessed != 0u)
+        {
+            // Static recompilation has no "matching" percentage like a decomp.
+            // These shares say how much of the game's code runs as generated C++
+            // and how much is replaced by runtime handlers (SDK/HLE stubs).
+            const auto percent = [&](size_t part)
+            {
+                return 100.0 * static_cast<double>(part) / static_cast<double>(m_counters.functionsProcessed);
+            };
+            const size_t clean = m_counters.functionsProcessed > m_counters.indirectFallbackPromotions
+                                     ? m_counters.functionsProcessed - m_counters.indirectFallbackPromotions
+                                     : 0u;
+            os << std::fixed << std::setprecision(1)
+               << "Coverage: " << percent(m_counters.functionsRecompiled) << "% recompiled, "
+               << percent(m_counters.functionsStubbed) << "% runtime stubs, "
+               << percent(m_counters.functionsSkipped + m_counters.decodeFailures) << "% skipped or undecodable; "
+               << percent(clean) << "% without unresolved indirect jumps" << std::defaultfloat << std::endl;
+        }
 
         size_t warnings = 0;
         size_t errors = 0;

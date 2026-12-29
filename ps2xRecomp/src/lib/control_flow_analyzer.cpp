@@ -334,6 +334,34 @@ namespace ps2recomp
                                         break;
                                     }
                                 }
+
+                                // Resume entries (entry_*) start mid-function, often between the bounds
+                                // check and the table load; look at the raw code just before the start.
+                                const int scanned = adduIndex;
+                                for (int back = 1; numCases == 0 && scanned + back <= 30; ++back)
+                                {
+                                    const uint32_t addr = function.start - static_cast<uint32_t>(back) * 4u;
+                                    uint32_t word = 0;
+                                    bool found = false;
+                                    for (const auto &sec : m_sections)
+                                    {
+                                        if (sec.isCode && sec.data && addr >= sec.address && addr + 4 <= sec.address + sec.size)
+                                        {
+                                            std::memcpy(&word, sec.data + (addr - sec.address), 4);
+                                            found = true;
+                                            break;
+                                        }
+                                    }
+                                    if (!found)
+                                    {
+                                        break;
+                                    }
+                                    const uint32_t op = word >> 26;
+                                    if ((op == OPCODE_SLTIU || op == OPCODE_SLTI) && ((word >> 21) & 31u) == unshiftedIndexReg)
+                                    {
+                                        numCases = word & 0xFFFFu;
+                                    }
+                                }
                             }
 
                             if (!foundTable && numCases > 0 && numCases <= 1000)

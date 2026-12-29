@@ -478,6 +478,32 @@ void register_code_generator_tests()
         t.IsTrue(generated.find("label_1008:") == std::string::npos, "delay slot without incoming branch should not get a label");
     });
 
+    tc.Run("sign branches test the full 64-bit register", [](TestCase &t) {
+        Function func;
+        func.name = "sign_branches";
+        func.start = 0x3000;
+        func.end = 0x3020;
+        func.isRecompiled = true;
+        func.isStub = false;
+
+        Instruction bltz = makeIType(0x3000, OPCODE_REGIMM, 2, REGIMM_BLTZ, 1);
+        bltz.isBranch = true;
+        bltz.hasDelaySlot = true;
+        Instruction blez = makeIType(0x3008, OPCODE_BLEZ, 3, 0, 1);
+        blez.isBranch = true;
+        blez.hasDelaySlot = true;
+
+        std::vector<Instruction> instructions{bltz, makeNop(0x3004), blez, makeNop(0x300c),
+                                              makeNop(0x3010), makeNop(0x3014)};
+        CodeGenerator gen({}, {});
+        const std::string generated = gen.generateFunction(func, instructions, false);
+
+        t.IsTrue(generated.find("GPR_S64(ctx, 2) < 0") != std::string::npos,
+                 "BLTZ must use bit 63, e.g. after QMFC2 puts a VU lane in the upper word");
+        t.IsTrue(generated.find("GPR_S64(ctx, 3) <= 0") != std::string::npos, "BLEZ must compare all 64 bits");
+        t.IsTrue(generated.find("GPR_S32(ctx, 2) < 0") == std::string::npos, "BLTZ must not test only bit 31");
+    });
+
     tc.Run("labels delay slot when it is a branch target", [](TestCase &t) {
         Function func;
         func.name = "delay_slot_label";

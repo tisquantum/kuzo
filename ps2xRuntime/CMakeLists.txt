@@ -14,7 +14,7 @@ option(PS2X_ENABLE_RUNTIME_LOGS "Enable PS2 runtime logs" ON)
 option(PS2X_ENABLE_AGRESSIVE_LOGS "Enable very verbose/agressive PS2 runtime logs" ON)
 option(PS2X_ENABLE_IOP_RPC_TRACE "Log unhandled IOP/SIF RPC trace suggestions" ON)
 option(PS2X_STRICT_RETURN_DIAGNOSTICS "Route generated JR $ra returns through runtime branch diagnostics" OFF)
-option(PS2X_SHOW_WINDOWS_CONSOLE "Show a console window for ps2EntryRunner on Windows release builds" ON)
+option(PS2X_SHOW_WINDOWS_CONSOLE "Show a console window for ps2EntryRunner on Windows release builds" OFF)
 option(PS2X_ENABLE_DEBUG_UI "Build the desktop runtime debug UI" ON)
 
 if(PS2X_ENABLE_SCCACHE)
@@ -383,16 +383,31 @@ add_library(ps2_runtime STATIC
     src/lib/gs/ps2_gs_memory.cpp
     src/lib/gs/gs_frontend.cpp
     src/lib/gs/gs_cpu_backend.cpp
+    src/lib/gs/gs_gpu.cpp
+    src/lib/gs/gs_vk.cpp
+    src/lib/gs/gs_threaded_backend.cpp
     src/lib/ps2_iop_host.cpp
     src/lib/ps2_memory.cpp
     src/lib/ps2_pad.cpp
+    src/lib/ps2_input_host.cpp
+    src/lib/ps2_dualsense.cpp
+    src/lib/ps2_prompts.cpp
+    src/lib/ps2_disc.cpp
+    src/lib/ps2_launch.cpp
+    src/lib/ps2_screenshot.cpp
+    src/lib/ps2_profiler.cpp
     src/lib/ps2_rom_device.cpp
     src/lib/ps2_vfs.cpp
     src/lib/ps2_runtime.cpp
     src/lib/ps2_vif1_interpreter.cpp
+    src/lib/ps2_vu1_spec.cpp
+    src/lib/ps2_settings.cpp
+    src/lib/ps2_sound.cpp
     src/lib/vu/ps2_vu1_core.cpp
     src/lib/vu/ps2_vu1_upper.cpp
     src/lib/vu/ps2_vu1_lower.cpp
+    src/lib/vu/ps2_vu1_native.cpp
+    src/lib/vu/ps2_vu1_hle.cpp
     src/lib/games_database.cpp
 )
 
@@ -428,6 +443,10 @@ endif()
 target_compile_definitions(ps2_runtime PRIVATE
     PS2X_HAS_FFMPEG=$<BOOL:${PS2X_ENABLE_FFMPEG}>
 )
+
+if(MSVC)
+    target_compile_options(ps2_runtime PRIVATE /Zi /FS)
+endif()
 
 file(GLOB_RECURSE KERNEL_SRC_FILES CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/src/lib/Kernel/*.cpp"
@@ -499,6 +518,12 @@ endif()
 
 if(MSVC)
     target_compile_options(ps2EntryRunner PRIVATE /FS)
+    # Public symbols in a PDB let PS2X_PROFILE name functions. NOICF keeps those names unambiguous.
+    target_link_options(ps2EntryRunner PRIVATE /DEBUG /OPT:REF /OPT:NOICF)
+    # The icon, and a manifest that makes every path UTF-8.
+    target_sources(ps2EntryRunner PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/../docs/art/kuzo.rc"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../docs/art/kuzo.manifest")
 endif()
 
 target_include_directories(ps2_runtime PUBLIC
@@ -507,6 +532,31 @@ target_include_directories(ps2_runtime PUBLIC
 )
 
 target_link_libraries(ps2_runtime PUBLIC ps2_host_backend ffmpeg ps2_iop)
+if(WIN32)
+    target_link_libraries(ps2_runtime PUBLIC d3d11 d3dcompiler)
+    # Vulkan is loaded at run time (volk); only headers are needed to build.
+    set(PS2X_THIRD_PARTY_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../third_party")
+    if(EXISTS "${PS2X_THIRD_PARTY_DIR}/volk/volk.h" AND EXISTS "${PS2X_THIRD_PARTY_DIR}/Vulkan-Headers/include")
+        set(PS2X_VULKAN_HEADERS_DIR "${PS2X_THIRD_PARTY_DIR}/Vulkan-Headers")
+        set(PS2X_VOLK_DIR "${PS2X_THIRD_PARTY_DIR}/volk")
+    else()
+        FetchContent_Declare(vulkan_headers
+            GIT_REPOSITORY https://github.com/KhronosGroup/Vulkan-Headers.git
+            GIT_TAG cde2207d8bc426cfd201ffd67031e7b135a01df7
+            SOURCE_SUBDIR do-not-configure)
+        FetchContent_Declare(volk
+            GIT_REPOSITORY https://github.com/zeux/volk.git
+            GIT_TAG b7764bc7f5880139859a15d1609d2ee0c6251608
+            SOURCE_SUBDIR do-not-configure)
+        FetchContent_MakeAvailable(vulkan_headers volk)
+        set(PS2X_VULKAN_HEADERS_DIR "${vulkan_headers_SOURCE_DIR}")
+        set(PS2X_VOLK_DIR "${volk_SOURCE_DIR}")
+    endif()
+    target_include_directories(ps2_runtime PUBLIC
+        "${PS2X_VULKAN_HEADERS_DIR}/include"
+        "${PS2X_VOLK_DIR}")
+    target_compile_definitions(ps2_runtime PRIVATE VK_NO_PROTOTYPES)
+endif()
 target_link_libraries(ps2EntryRunner
     PRIVATE
     ps2_runtime
@@ -515,6 +565,8 @@ target_link_libraries(ps2EntryRunner
 if(PS2X_ENABLE_DEBUG_UI AND NOT PS2X_IS_VITA AND NOT PS2X_IS_ANDROID)
     target_sources(ps2EntryRunner PRIVATE
         src/lib/ps2_debug_panel.cpp
+        src/lib/ps2_options_menu.cpp
+        src/lib/ps2_launcher.cpp
     )
     target_link_libraries(ps2EntryRunner PRIVATE rlImGui imgui)
     target_compile_definitions(ps2EntryRunner PRIVATE PS2X_ENABLE_DEBUG_UI=1)

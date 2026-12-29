@@ -5,6 +5,8 @@
 #include <map>
 #include <iostream>
 #include <exception>
+#include <cstdlib>
+#include <algorithm>
 
 class TestCase;
 using TestRunnerCallback = std::function<void(TestCase&)>;
@@ -125,10 +127,28 @@ public:
         int failedCount = 0;
         int totalTests = 0;
 
+        // PS2X_TEST_SUITE=<text>[,<text>...] runs only the suites whose name contains one of them.
+        const char* filterValue = std::getenv("PS2X_TEST_SUITE");
+        const std::string suiteFilter = filterValue ? filterValue : "";
+        const auto wanted = [&suiteFilter](const std::string& name)
+        {
+            for (size_t at = 0; at < suiteFilter.size();)
+            {
+                const size_t end = std::min(suiteFilter.find(',', at), suiteFilter.size());
+                if (end > at && name.find(suiteFilter.substr(at, end - at)) != std::string::npos)
+                    return true;
+                at = end + 1;
+            }
+            return suiteFilter.empty();
+        };
+
         for (auto& c : m_cases)
         {
             const std::string& suiteName = c.first;
             const TestCaseCallback& suiteCallback = c.second;
+
+            if (!wanted(suiteName))
+                continue;
 
             std::cout << "\n[Suite]: " << suiteName << std::endl;
 

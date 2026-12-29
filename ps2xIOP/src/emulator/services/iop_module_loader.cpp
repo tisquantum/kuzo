@@ -432,7 +432,7 @@ namespace ps2x::iop::detail
         if (relocate)
         {
             base = alignUp(moduleCursor, 0x100u);
-            if (base + span >= IopMemory::HeapBase)
+            if (base + span >= memory.moduleLimit())
             {
                 result.error = IopImageLoadError::ArenaExhausted;
                 return result;

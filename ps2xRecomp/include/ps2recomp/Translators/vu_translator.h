@@ -15,6 +15,7 @@ namespace ps2recomp
         std::string translate(const Instruction &inst);
 
     private:
+        std::string translateInstruction(const Instruction &inst);
         CodeGenerator &m_codeGenerator;
     };
 }

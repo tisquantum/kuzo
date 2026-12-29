@@ -10,6 +10,9 @@
 #include <atomic>
 #include <iostream>
 #include <mutex>
+#include <condition_variable>
+#include <deque>
+#include <thread>
 
 #include "gs/ps2_gif_arbiter.h"
 #if defined(_MSC_VER)
@@ -321,6 +324,10 @@ public:
     void setVu1MscalCallback(Vu1MscalCallback cb) { m_vu1MscalCallback = std::move(cb); }
     using Vu1MscntCallback = std::function<void(uint32_t top, uint32_t itop)>;
     void setVu1MscntCallback(Vu1MscntCallback cb) { m_vu1MscntCallback = std::move(cb); }
+    using Vu0MscalCallback = std::function<void(uint32_t startPC, uint32_t itop)>;
+    void setVu0MscalCallback(Vu0MscalCallback cb) { m_vu0MscalCallback = std::move(cb); }
+    using Vu0MscntCallback = std::function<void(uint32_t itop)>;
+    void setVu0MscntCallback(Vu0MscntCallback cb) { m_vu0MscntCallback = std::move(cb); }
 
     uint8_t *getVU1Code() { return m_vu1Code; }
     const uint8_t *getVU1Code() const { return m_vu1Code; }
@@ -335,6 +342,10 @@ public:
     void flushMaskedPath3Packets(bool drainImmediately = true);
 
     void submitGifPacket(GifPathId pathId, const uint8_t *data, uint32_t sizeBytes, bool drainImmediately = true, bool path2DirectHl = false);
+    // GIF data an HLE stub sends from the EE (libgraph's draw environment).
+    // With transfer work queued it goes behind that work, as PATH3, and the
+    // call returns true; false means the caller hands it to the GS itself.
+    bool queueGifPacket(const uint8_t *data, uint32_t sizeBytes);
     void processGIFPacket(uint32_t srcPhysAddr, uint32_t qwCount);
     void processGIFPacket(const uint8_t *data, uint32_t sizeBytes);
     bool tryProcessNativeGifImageUploadChain(GS &gs, uint32_t tadr, uint32_t chcr);
@@ -344,6 +355,12 @@ public:
     void processVIF1Data(uint32_t srcPhysAddr, uint32_t sizeBytes);
     void processVIF1Data(const uint8_t *data, uint32_t sizeBytes);
     void processPendingTransfers();
+    // PS2X_ASYNC_XFER=1 runs GIF and VIF1 DMA data (VU1, PATH1-3, the GS
+    // frontend) on a worker, as the hardware does alongside the EE. The EE
+    // still sees each DMA complete at once. Code on the EE side that reads or
+    // feeds GS, VU1, VIF or GIF state calls this first; it returns at once
+    // when nothing is queued or when called from the worker.
+    void drainTransfers();
     std::vector<uint32_t> consumeCompletedDmacCauses();
 
     int pollDmaRegisters();
@@ -374,8 +391,16 @@ public:
     std::atomic<uint64_t> m_gifCopyCount{0};
     std::atomic<uint64_t> m_gsWriteCount{0};
     std::atomic<uint64_t> m_vifWriteCount{0};
-    std::atomic<uint64_t> m_vu0CodeGeneration{0};
-    std::atomic<uint64_t> m_vu1CodeGeneration{0};
+    // Generations are unique across instances: caches of compiled VU code are
+    // keyed by code pointer and generation, and a new instance may reuse the
+    // address of a freed one.
+    static uint64_t nextCodeGeneration()
+    {
+        static std::atomic<uint64_t> s_next{1};
+        return s_next.fetch_add(1, std::memory_order_relaxed);
+    }
+    std::atomic<uint64_t> m_vu0CodeGeneration{nextCodeGeneration()};
+    std::atomic<uint64_t> m_vu1CodeGeneration{nextCodeGeneration()};
     // I/O registers
     std::unordered_map<uint32_t, uint32_t> m_ioRegisters;
 
@@ -401,13 +426,17 @@ public:
     GifArbiter *m_gifArbiter = nullptr;
     Vu1MscalCallback m_vu1MscalCallback;
     Vu1MscntCallback m_vu1MscntCallback;
+    Vu0MscalCallback m_vu0MscalCallback;
+    Vu0MscntCallback m_vu0MscntCallback;
 
     uint8_t *m_vu0Code = nullptr;
     uint8_t *m_vu0Data = nullptr;
     uint8_t *m_vu1Code = nullptr;
     uint8_t *m_vu1Data = nullptr;
     bool m_path3Masked = false;
-    uint32_t m_vif1PendingPath2ImageQwc = 0u;
+    uint32_t m_vif1PendingPath2ImageQwc = 0u;  // GIF IMAGE qwords a DIRECT left open
+    uint32_t m_vif1PendingDirectQwc = 0u;      // DIRECT data cut off at the end of a transfer
+    bool m_vif1PendingDirectHl = false;
     bool m_vif1PendingPath2DirectHl = false;
     std::vector<std::vector<uint8_t>> m_path3MaskedFifo;
 
@@ -421,6 +450,49 @@ public:
     std::vector<PendingTransfer> m_pendingGifTransfers;
     std::vector<PendingTransfer> m_pendingVif0Transfers;
     std::vector<PendingTransfer> m_pendingVif1Transfers;
+    void runTransferData(std::vector<PendingTransfer> &gif, std::vector<PendingTransfer> &vif0,
+                         std::vector<PendingTransfer> &vif1, const std::vector<uint32_t> &vif1Origins);
+    void snapshotTransfer(PendingTransfer &transfer);
+    void transferWorkerLoop();
+    void gsStageLoop();
+    // State the transfer worker owns: GIF regs, VIF1 regs, the VIF1/GIF
+    // FIFOs, VU1 memory and the GS. VIF0/VU0 stay with the EE.
+    static bool transferVisible(uint32_t address)
+    {
+        address &= 0x1FFFFFFFu;
+        return (address >= 0x10003000u && address < 0x10003800u) ||
+               (address >= 0x10003C00u && address < 0x10004000u) ||
+               (address >= 0x10005000u && address < 0x10007000u) ||
+               (address >= 0x11008000u && address < 0x11010000u) ||
+               (address >= 0x12000000u && address < 0x12002000u);
+    }
+    // Frame pipelining of GS privileged register accesses (ps2_memory.cpp).
+    bool csrReadSkipsDrain(uint32_t address) const;
+    bool queueGsPrivWrite(uint32_t address, uint32_t size, uint64_t value);
+    void applyGsPrivWrite(uint32_t address, uint32_t size, uint64_t value);
+    void syncTransfersFor(uint32_t address)
+    {
+        if (m_xferOutstanding.load(std::memory_order_acquire) != 0u && transferVisible(address))
+            drainTransfers();
+    }
+    struct TransferJob
+    {
+        std::vector<PendingTransfer> gif;
+        std::vector<PendingTransfer> vif1;
+        std::vector<uint32_t> vif1Origins;
+    };
+    bool m_xferAsync = false;
+    bool m_xferStop = false;
+    std::thread m_xferThread;
+    std::mutex m_xferMutex;
+    std::condition_variable m_xferWake;
+    std::condition_variable m_xferIdle;
+    std::deque<TransferJob> m_xferJobs;
+    std::atomic<uint32_t> m_xferOutstanding{0u}; // worker jobs plus GS stage batches
+    // GS packet processing, fed by the arbiter so VU1 never waits on the GS.
+    std::thread m_gsStageThread;
+    std::condition_variable m_gsStageWake;
+    std::deque<std::vector<GifArbiterPacket>> m_gsStageJobs;
     std::mutex m_completedDmacMutex;
     std::vector<uint32_t> m_completedDmacCauses;
 
@@ -434,8 +506,8 @@ public:
 
     bool isAddressInRegion(uint32_t address, const CodeRegion &region);
     void markModified(uint32_t address, uint32_t size);
-    void markVU0CodeModified() { m_vu0CodeGeneration.fetch_add(1, std::memory_order_relaxed); }
-    void markVU1CodeModified() { m_vu1CodeGeneration.fetch_add(1, std::memory_order_relaxed); }
+    void markVU0CodeModified() { m_vu0CodeGeneration.store(nextCodeGeneration(), std::memory_order_relaxed); }
+    void markVU1CodeModified() { m_vu1CodeGeneration.store(nextCodeGeneration(), std::memory_order_relaxed); }
     bool isScratchpad(uint32_t address) const;
     uint8_t *mapVuMemory(uint32_t physAddr, uint32_t size, uint32_t &offset, uint32_t &limit);
     const uint8_t *mapVuMemory(uint32_t physAddr, uint32_t size, uint32_t &offset, uint32_t &limit) const;
@@ -449,6 +521,12 @@ public:
     };
 
     std::array<EeTimer, 4> m_eeTimers{};
+    // EE cycles not yet applied to the timers; applied once they could reach
+    // the next timer event (m_eeTimerBudget) or a timer/IO register is touched.
+    uint64_t m_eeTimerPending = 0;
+    uint64_t m_eeTimerBudget = 0;
+    uint32_t m_eeTimerLatched = 0; // interrupts raised by a flush on register access
+    uint32_t flushEeTimers() noexcept;
     bool tryProcessScratchpadDma(uint32_t channelBase, uint32_t chcr);
     void completeDmacChannel(uint32_t channelBase, uint32_t cause);
     void queueCompletedDmacCause(uint32_t cause);

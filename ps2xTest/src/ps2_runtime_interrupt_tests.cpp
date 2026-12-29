@@ -72,6 +72,9 @@ namespace
     constexpr uint32_t kInvocationQueuePc = 0x00160530u;
     constexpr uint32_t kInvocationQueueResumePc = 0x00160540u;
     constexpr uint32_t kInvocationQueueHandlerPc = 0x00160550u;
+    constexpr uint32_t kDmacLatchMainPc = 0x00160600u;
+    constexpr uint32_t kDmacLatchResumePc = 0x00160610u;
+    constexpr uint32_t kDmacLatchHandlerPc = 0x00160620u;
 
     constexpr uint32_t kTimer2Count = 0x10001000u;
     constexpr uint32_t kTimer2Mode = 0x10001010u;
@@ -180,6 +183,37 @@ namespace
         g_dispatchTrace.push_back(2);
         g_lastIntcArg.store(getRegU32(ctx, 5), std::memory_order_relaxed);
         ctx->pc = 0u;
+    }
+
+    bool g_dmacLatchAckBeforeEnable = false;
+    uint32_t g_dmacLatchHandlerRuns = 0u;
+
+    void schedulerDmacLatchHandler(uint8_t *, R5900Context *ctx, PS2Runtime *)
+    {
+        ++g_dmacLatchHandlerRuns;
+        ctx->pc = 0u;
+    }
+
+    void schedulerDmacLatchMain(uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        EeScheduler &scheduler = runtime->eeScheduler();
+        PS2Memory &memory = runtime->memory();
+        scheduler.addIrqHandler(true, 1u, kDmacLatchHandlerPc, true, 0u, 0u, 0u);
+        scheduler.setIrqCauseEnabled(true, 1u, false);
+
+        memory.m_ioRegisters[0x1000E010u] = 1u << 1u;
+        scheduler.dispatchIrq(true, 1u);
+        if (g_dmacLatchAckBeforeEnable)
+            memory.writeIORegister(0x1000E010u, 1u << 1u);
+        scheduler.setIrqCauseEnabled(true, 1u, true);
+
+        ctx->pc = kDmacLatchResumePc;
+    }
+
+    void schedulerDmacLatchResume(uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        ctx->pc = 0u;
+        runtime->requestStop();
     }
 
     void schedulerIrqWait(uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
@@ -544,6 +578,31 @@ void register_ps2_runtime_interrupt_tests()
                      "the dispatcher should run wait, IRQ frame, then the resumed base context in exact order");
             t.Equals(g_lastIntcArg.load(std::memory_order_relaxed), 0xCAFEu,
                      "the IRQ frame should receive its registered argument");
+        });
+
+        tc.Run("DMAC completion while masked fires when the channel is re-enabled", [](TestCase &t)
+        {
+            for (const bool ackFirst : {false, true})
+            {
+                TestEnv env;
+                env.runtime.registerFunction(kDmacLatchMainPc, schedulerDmacLatchMain);
+                env.runtime.registerFunction(kDmacLatchResumePc, schedulerDmacLatchResume);
+                env.runtime.registerFunction(kDmacLatchHandlerPc, schedulerDmacLatchHandler);
+
+                g_dmacLatchAckBeforeEnable = ackFirst;
+                g_dmacLatchHandlerRuns = 0u;
+                R5900Context mainContext{};
+                mainContext.pc = kDmacLatchMainPc;
+                env.runtime.eeScheduler().reset(env.rdram.data(), mainContext);
+                env.runtime.eeScheduler().run();
+
+                if (ackFirst)
+                    t.Equals(g_dmacLatchHandlerRuns, 0u,
+                             "a completion acknowledged in D_STAT before EnableDmac should not fire");
+                else
+                    t.Equals(g_dmacLatchHandlerRuns, 1u,
+                             "a completion raised while masked should fire once EnableDmac unmasks it");
+            }
         });
 
         tc.Run("IRQ callbacks use an isolated invocation stack", [](TestCase &t)

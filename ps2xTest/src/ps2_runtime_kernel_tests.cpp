@@ -922,6 +922,74 @@ void register_ps2_runtime_kernel_tests()
             t.Equals(reused, heapBase, "guestFree should make the head block reusable");
         });
 
+        tc.Run("explicit SetupHeap size may extend past the default heap end", [](TestCase &t)
+        {
+            TestEnv env;
+
+            constexpr uint32_t kBase = 0x01E5D150u;
+            constexpr uint32_t kSize = 0x00192EB4u;
+            constexpr uint32_t kEnd = kBase + kSize;
+
+            setRegU32(env.ctx, 4, kBase);
+            setRegU32(env.ctx, 5, kSize);
+            t.IsTrue(callSyscall(0x3Du, env.rdram.data(), &env.ctx, &env.runtime), "SetupHeap syscall should dispatch");
+            t.Equals(static_cast<uint32_t>(getRegS32(env.ctx, 2)), kBase, "SetupHeap should keep the requested base");
+
+            t.IsTrue(callSyscall(0x3Eu, env.rdram.data(), &env.ctx, &env.runtime), "EndOfHeap syscall should dispatch");
+            t.Equals(static_cast<uint32_t>(getRegS32(env.ctx, 2)), kEnd,
+                     "EndOfHeap should report base+size when that extends past 0x01F00000");
+            t.Equals(env.runtime.guestHeapLimit(), kEnd, "the runtime heap limit should match the explicit size");
+
+            const uint32_t block = env.runtime.guestMalloc(0x00100000u, 16u);
+            t.IsTrue(block != 0u, "a megabyte allocation should fit in the unclamped heap");
+            t.IsTrue(block >= kBase && block + 0x00100000u <= kEnd, "the allocation should stay inside the requested heap");
+            env.runtime.guestFree(block);
+        });
+
+        tc.Run("kernel pools stay below user RAM and callback stacks recycle", [](TestCase &t)
+        {
+            constexpr uint32_t kStackFloor = 0x00030000u;
+            constexpr uint32_t kStackTop = 0x00080000u;
+            TestEnv env;
+            constexpr uint32_t kStackSize = 0x4000u;
+            constexpr int kCapacity = 20;
+            std::vector<uint32_t> tops;
+            tops.reserve(kCapacity);
+            for (int i = 0; i < kCapacity; ++i)
+            {
+                const uint32_t top = env.runtime.reserveAsyncCallbackStack(kStackSize, 16u);
+                t.IsTrue(top != 0u, "each of the 20 callback stacks should allocate");
+                const uint32_t base = (top + 0x10u) - kStackSize;
+                t.IsTrue(base >= kStackFloor && top + 0x10u <= kStackTop,
+                         "a callback stack should stay inside kernel RAM");
+                for (uint32_t previous : tops)
+                {
+                    const uint32_t previousBase = (previous + 0x10u) - kStackSize;
+                    const bool overlap = base < previous + 0x10u && previousBase < top + 0x10u;
+                    t.IsFalse(overlap, "concurrent callback stacks should not overlap");
+                }
+                tops.push_back(top);
+            }
+
+            t.Equals(env.runtime.reserveAsyncCallbackStack(kStackSize, 16u), 0u,
+                     "a 21st live callback stack should be refused");
+
+            for (uint32_t top : tops)
+            {
+                env.runtime.releaseAsyncCallbackStack(top);
+            }
+
+            const uint32_t recycled = env.runtime.reserveAsyncCallbackStack(kStackSize, 16u);
+            t.Equals(recycled, tops.back(), "a released stack should be reused before growing the arena");
+            for (int i = 1; i < kCapacity; ++i)
+            {
+                t.IsTrue(env.runtime.reserveAsyncCallbackStack(kStackSize, 16u) != 0u,
+                         "releasing every stack should restore the full concurrent capacity");
+            }
+            t.Equals(env.runtime.reserveAsyncCallbackStack(kStackSize, 16u), 0u,
+                     "restored capacity should still stop at 20 live stacks");
+        });
+
         tc.Run("memalign stubs allocate aligned guest memory", [](TestCase &t)
         {
             TestEnv env;

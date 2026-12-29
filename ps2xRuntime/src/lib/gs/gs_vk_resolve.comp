@@ -1,0 +1,18 @@
+#version 450
+// Upscaled target -> native-size copy for the download to local memory. Each
+// native pixel takes one sample of its scale x scale block: the centre one
+// for odd scales (exactly where the GS samples), else the one just past it.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0, rg32ui) uniform readonly uimage2D gScaled;
+layout(set = 0, binding = 1, rg32ui) uniform writeonly uimage2D gNative;
+layout(push_constant) uniform PC {
+    int scale;
+} pc;
+
+void main() {
+    ivec2 xy = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize(gNative);
+    if (xy.x >= size.x || xy.y >= size.y)
+        return;
+    imageStore(gNative, xy, imageLoad(gScaled, xy * pc.scale + pc.scale / 2));
+}

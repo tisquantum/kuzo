@@ -9,6 +9,7 @@
 #include <array>
 #include <cstring>
 #include <limits>
+#include <sstream>
 #include <vector>
 
 namespace ps2x::iop::detail
@@ -221,6 +222,14 @@ namespace ps2x::iop::detail
             server.callbackBuffer = m_memory.read32(stackPointer + 20u);
             server.queue = m_memory.read32(stackPointer + 24u);
             m_servers[server.sid] = server;
+            {
+                std::ostringstream out;
+                out << "[IOP rpc] register sid=0x" << std::hex << server.sid
+                    << " fn=0x" << server.function
+                    << " buf=0x" << server.buffer
+                    << " cb=0x" << server.callback;
+                m_host.log(LogLevel::Info, out.str());
+            }
             if (server.serverData != 0u)
             {
                 m_memory.write32(server.serverData + 0x20u, server.sid);
@@ -278,8 +287,19 @@ namespace ps2x::iop::detail
         RpcResult result{};
         const auto serverIt = m_servers.find(request.sid);
         if (serverIt == m_servers.end() || serverIt->second.function == 0u)
+        {
+            static uint32_t missLogs = 0u;
+            if (missLogs < 32u)
+            {
+                ++missLogs;
+                std::ostringstream out;
+                out << "[IOP rpc] no server sid=0x" << std::hex << request.sid
+                    << " fn=" << std::dec << request.function
+                    << " send=" << request.send.size;
+                m_host.log(LogLevel::Warning, out.str());
+            }
             return result;
-
+        }
         RpcServer &server = serverIt->second;
         if (request.send.size != 0u && server.buffer != 0u)
         {
@@ -338,6 +358,20 @@ namespace ps2x::iop::detail
                 server = m_servers.erase(server);
             else
                 ++server;
+        }
+    }
+
+    void IopRpcBridge::collectDebugLines(std::vector<std::string> &lines) const
+    {
+        for (const auto &[sid, server] : m_servers)
+        {
+            std::ostringstream line;
+            line << "[IOP rpc] sid=0x" << std::hex << sid
+                 << " fn=0x" << server.function
+                 << " buf=0x" << server.buffer
+                 << " cb=0x" << server.callback
+                 << " gp=0x" << server.gp;
+            lines.push_back(line.str());
         }
     }
 

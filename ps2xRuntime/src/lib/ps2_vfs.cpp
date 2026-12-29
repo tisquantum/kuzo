@@ -1,5 +1,6 @@
 #include "runtime/ps2_vfs.h"
 
+#include "runtime/ps2_disc.h"
 #include "runtime/ps2_memory.h"
 #include "runtime/ps2_rom_device.h"
 
@@ -8,6 +9,7 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <limits>
 #include <utility>
 
@@ -105,6 +107,50 @@ namespace
         size_t m_position = 0u;
     };
 
+    // A file inside the player's disc image.
+    class DiscOpenFile final : public IPS2OpenFile
+    {
+    public:
+        explicit DiscOpenFile(const ps2x::disc::File &file)
+            : m_image(ps2x::disc::image(), std::ios::binary), m_base(static_cast<int64_t>(file.sector) * 2048), m_size(file.size) {}
+
+        [[nodiscard]] bool good() const { return m_image.good(); }
+
+        int64_t read(void *destination, size_t size) override
+        {
+            if (!destination && size != 0u)
+                return -1;
+            const size_t count = static_cast<size_t>(std::min<int64_t>(static_cast<int64_t>(size), m_size - m_position));
+            m_image.clear();
+            m_image.seekg(m_base + m_position);
+            m_image.read(static_cast<char *>(destination), static_cast<std::streamsize>(count));
+            const int64_t bytes = m_image.gcount();
+            m_position += bytes;
+            return bytes == 0 && count != 0u ? -1 : bytes;
+        }
+
+        int64_t write(const void *, size_t) override
+        {
+            return -1;
+        }
+
+        int64_t seek(int64_t offset, int whence) override
+        {
+            if (whence != SEEK_SET && whence != SEEK_CUR && whence != SEEK_END)
+                return -1;
+            const int64_t position = offset + (whence == SEEK_CUR ? m_position : whence == SEEK_END ? m_size : 0);
+            if (position < 0 || position > m_size)
+                return -1;
+            return m_position = position;
+        }
+
+    private:
+        std::ifstream m_image;
+        int64_t m_base = 0;
+        int64_t m_size = 0;
+        int64_t m_position = 0;
+    };
+
     const char *hostMode(uint32_t flags)
     {
         const bool read = (flags & PS2_FIO_O_RDONLY) != 0u || (flags & PS2_FIO_O_RDWR) == PS2_FIO_O_RDWR;
@@ -170,6 +216,17 @@ int32_t PS2Vfs::open(std::string_view path, uint32_t flags, const PS2VfsMounts &
         if (!rom.readFile(parsed.path, bytes))
             return -1;
         file = std::make_unique<MemoryOpenFile>(std::move(bytes));
+    }
+    else if (const ps2x::disc::File *onDisc = parsed.device == ps2x::iop::Ps2PathDevice::Cdrom && ps2x::disc::isOpen()
+                                                  ? ps2x::disc::find(parsed.path)
+                                                  : nullptr)
+    {
+        if ((flags & PS2_FIO_O_RDWR) != PS2_FIO_O_RDONLY)
+            return -1;
+        auto opened = std::make_unique<DiscOpenFile>(*onDisc);
+        if (!opened->good())
+            return -1;
+        file = std::move(opened);
     }
     else
     {

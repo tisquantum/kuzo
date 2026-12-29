@@ -1136,6 +1136,92 @@ void register_ps2_vu1_tests()
             t.Equals(vu1.state().vi[1], 2, "second execution should rebuild decode after the direct write");
         });
 
+        tc.Run("Kri VU1 replay (PS2X_KRI_VU1_DUMP)", [](TestCase &t)
+        {
+            const char *prefix = std::getenv("PS2X_KRI_VU1_DUMP");
+            if (!prefix)
+                return;
+            const auto load = [](const std::string &path, uint8_t *dst, size_t size)
+            {
+                FILE *f = std::fopen(path.c_str(), "rb");
+                if (!f)
+                    return false;
+                const size_t got = std::fread(dst, 1, size, f);
+                std::fclose(f);
+                return got == size;
+            };
+            struct Case
+            {
+                const char *name;
+                float verts[3][4];
+                uint32_t hx;
+                uint32_t hw;
+            };
+            const Case cases[] = {
+                {"inside", {{-0.05f, -0.05f, 0.0f, 1}, {0.05f, -0.05f, 0.0f, 1}, {0.0f, 0.05f, 0.0f, 1}}},
+                {"crosses-x", {{-0.05f, -0.05f, 0.0f, 1}, {1.5f, -0.05f, 0.0f, 1}, {0.0f, 0.05f, 0.0f, 1}}},
+                {"crosses-minus-z", {{-0.05f, -0.05f, 0.0f, 1}, {0.05f, -0.05f, 0.0f, 1}, {0.0f, 0.05f, -1.5f, 1}}},
+                {"crosses-plus-z", {{-0.05f, -0.05f, 0.0f, 1}, {0.05f, -0.05f, 0.0f, 1}, {0.0f, 0.05f, 1.5f, 1}}},
+                {"crosses-plus-y", {{-0.05f, -0.05f, 0.0f, 1}, {0.05f, -0.05f, 0.0f, 1}, {0.0f, 1.5f, 0.0f, 1}}},
+                {"flag1-inside", {{-0.05f, -0.05f, 0.0f, 1}, {0.05f, -0.05f, 0.0f, 1}, {0.0f, 0.05f, 0.0f, 1}}, 0u, 1u},
+                {"flag1-minus-z", {{-0.05f, -0.05f, 0.0f, 1}, {0.05f, -0.05f, 0.0f, 1}, {0.0f, 0.05f, -1.5f, 1}}, 0u, 1u},
+                {"flag1-crosses-x", {{-0.05f, -0.05f, 0.0f, 1}, {1.5f, -0.05f, 0.0f, 1}, {0.0f, 0.05f, 0.0f, 1}}, 0u, 1u},
+            };
+            for (const Case &c : cases)
+            {
+                PS2Memory mem;
+                t.IsTrue(mem.initialize(), "PS2Memory initialize should succeed");
+                std::vector<std::vector<uint8_t>> captured;
+                mem.setGifPacketCallback([&](const uint8_t *data, uint32_t sizeBytes)
+                                         { captured.emplace_back(data, data + sizeBytes); });
+                std::vector<uint8_t> vram(PS2_GS_VRAM_SIZE, 0u);
+                GS gs;
+                gs.init(vram.data(), static_cast<uint32_t>(vram.size()), nullptr);
+                uint8_t *code = mem.getVU1Code();
+                uint8_t *data = mem.getVU1Data();
+                t.IsTrue(load(std::string(prefix) + "_code.bin", code, PS2_VU1_CODE_SIZE), "load code");
+                t.IsTrue(load(std::string(prefix) + "_data.bin", data, PS2_VU1_DATA_SIZE), "load data");
+                std::memset(data, 0, 0x100 * 16);
+                const uint32_t header[4] = {c.hx, 1u, 0u, c.hw};
+                std::memcpy(data, header, 16);
+                const uint64_t tag[2] = {3ull | (1ull << 15) | (1ull << 46) | (4ull << 47) | (3ull << 60), 0x512ull};
+                std::memcpy(data + 16, tag, 16);
+                for (int v = 0; v < 3; ++v)
+                {
+                    const float pos[4] = {c.verts[v][0], c.verts[v][1], c.verts[v][2], 0.0f};
+                    std::memcpy(data + (2 + v) * 16, pos, 16);
+                    const int32_t rgba[4] = {128, 64, 32, 128};
+                    std::memcpy(data + (5 + v) * 16, rgba, 16);
+                    const float st[4] = {0.5f, 0.5f, 0.0f, 0.0f};
+                    std::memcpy(data + (8 + v) * 16, st, 16);
+                }
+                VU1Interpreter vu1;
+                auto &s = vu1.state();
+                const float clipM[4][4] = {{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}, {0, 0, 0, 1}};
+                for (int i = 0; i < 4; ++i)
+                {
+                    std::memcpy(s.vf[13 + i], clipM[i], 16);
+                    std::memcpy(s.vf[1 + i], data + (922 + i) * 16, 16);
+                }
+                vu1.execute(code, PS2_VU1_CODE_SIZE, data, PS2_VU1_DATA_SIZE, gs, &mem, 0x48u, 0u, 0u, 200000u);
+                std::printf("[replay] %s: %zu packets, pc=0x%x cycles=%llu\n", c.name, captured.size(),
+                            s.pc, static_cast<unsigned long long>(s.cycles));
+                for (const auto &p : captured)
+                {
+                    for (size_t q = 0; q + 16 <= p.size(); q += 16)
+                    {
+                        uint32_t w[4];
+                        std::memcpy(w, p.data() + q, 16);
+                        float f[4];
+                        std::memcpy(f, w, 16);
+                        std::printf("   %08x %08x %08x %08x   (%d %d)\n", w[0], w[1], w[2], w[3],
+                                    static_cast<int>(w[0]) / 16, static_cast<int>(w[1]) / 16);
+                    }
+                    std::printf("   --\n");
+                }
+            }
+        });
+
         tc.Run("XGKICK sends a VU memory GIF packet through PATH1", [](TestCase &t)
         {
             PS2Memory mem;
@@ -1631,6 +1717,43 @@ void register_ps2_vu1_tests()
                      "FCGET on cycle four should observe the committed +X CLIP bit");
             t.Equals(vu1.state().clip, 1u,
                      "CLIP should shift and commit the six new comparison bits");
+        });
+
+        // Dependent FMACs stall until the result lands. The native JIT keeps
+        // these stalls inside one block, so values, flags and the cycle count
+        // must match the interpreter (run once with PS2X_VU_NATIVE=0).
+        tc.Run("VU1 dependent FMAC, SQ and WAITQ stalls keep interpreter timing", [](TestCase &t)
+        {
+            Vu1Fixture fx;
+            t.IsTrue(fx.initialize(), "VU1 fixture should initialize");
+
+            writeVuInstructionPair(fx.code, 0u, 0u, makeVuUpper(0x28u, 0xFu, 2u, 1u, 3u));                    // ADD vf3, vf1, vf2
+            writeVuInstructionPair(fx.code, 8u, makeVuDiv(1u, 2u, 0u, 0u), makeVuUpper(0x2Au, 0xFu, 2u, 3u, 4u)); // DIV Q, vf1x, vf2x | MUL vf4, vf3, vf2
+            writeVuInstructionPair(fx.code, 16u, makeVuFlagRegister(0x1Au, 4u, 5u), makeVuUpper(0x2Cu, 0xFu, 1u, 4u, 5u)); // FMAND vi4, vi5 | SUB vf5, vf4, vf1
+            writeVuInstructionPair(fx.code, 24u, makeVuSq(0xFu, 5u, 0u, 2), kVuUpperNop);                       // SQ vf5, 2(vi0)
+            writeVuInstructionPair(fx.code, 32u, makeVuLowerSpecial(0x3Bu, 0u), kVuUpperNop);                   // WAITQ
+            writeVuInstructionPair(fx.code, 40u, 0u, makeVuUpper(0x1Cu, 0x8u, 0u, 2u, 6u));                     // MULq.x vf6, vf2, Q
+            writeVuInstructionPair(fx.code, 48u, 0u, kVuUpperNop | 0x40000000u);                                // NOP[E]
+            writeVuInstructionPair(fx.code, 56u, 0u, kVuUpperNop);
+
+            VU1Interpreter vu1;
+            const float one[4] = {1.0f, 2.0f, 3.0f, 4.0f};
+            for (int i = 0; i < 4; ++i)
+            {
+                vu1.state().vf[1][i] = one[i];
+                vu1.state().vf[2][i] = 2.0f;
+            }
+            vu1.state().vi[5] = 0xFFFF;
+            vu1.execute(fx.code, PS2_VU1_CODE_SIZE, fx.data, PS2_VU1_DATA_SIZE, fx.gs, &fx.mem, 0u, 0u, 0u, 1000u);
+
+            float stored[4] = {};
+            readVuQword(fx.data, 2u, stored);
+            t.Equals(vu1.state().vf[4][3], 12.0f, "MUL should read the ADD result after stalling");
+            t.Equals(stored[0], 5.0f, "SQ should store the SUB result x after stalling");
+            t.Equals(stored[3], 8.0f, "SQ should store the SUB result w after stalling");
+            t.Equals(vu1.state().vf[6][0], 1.0f, "MULq after WAITQ should see the DIV result");
+            t.Equals(vu1.state().cycles, static_cast<uint64_t>(18u),
+                     "the stalls should cost the same cycles as in the interpreter");
         });
 
         tc.Run("VU1 FMAC normalizes overflow and underflow before writing results", [](TestCase &t)

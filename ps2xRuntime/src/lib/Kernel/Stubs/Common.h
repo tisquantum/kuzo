@@ -27,4 +27,6 @@
 #include <limits>
 
 #include "ps2_host_backend.h"
+#include "runtime/ps2_prompts.h"
+#include "runtime/ps2_disc.h"
 #include "Helpers/Support.h"

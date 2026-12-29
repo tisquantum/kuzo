@@ -1,0 +1,17 @@
+#version 450
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform usampler2D gStore;
+layout(set = 0, binding = 1, rgba8) uniform image2D gColor;
+
+void main() {
+    ivec2 xy = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize(gColor);
+    if (xy.x >= size.x || xy.y >= size.y)
+        return;
+    uint color = texelFetch(gStore, xy, 0).x;
+    imageStore(gColor, xy, vec4(
+        float(color & 255u),
+        float((color >> 8) & 255u),
+        float((color >> 16) & 255u),
+        float((color >> 24) & 255u)) / 255.0);
+}

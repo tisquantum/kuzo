@@ -4,6 +4,7 @@
 #include "../iop_emulator_const.h"
 
 #include <algorithm>
+#include <sstream>
 
 namespace ps2x::iop::detail
 {
@@ -189,6 +190,14 @@ namespace ps2x::iop::detail
                 else
                     sleepCurrent(cpu);
             }
+            else
+            {
+                // RPC and other guest calls have no kernel thread. Returning
+                // here used to busy-spin the caller and starve the worker that
+                // is supposed to finish the wait.
+                cpu.yielded = true;
+                cpu.offThreadWait = true;
+            }
             setV0(0);
             return true;
         case 25:
@@ -259,6 +268,13 @@ namespace ps2x::iop::detail
             {
                 const uint64_t delayCycles = (static_cast<uint64_t>(cpu.gpr[4]) * kIopClockHz + 999'999ull) / 1'000'000ull;
                 delayCurrentUntil(currentCycle + std::max<uint64_t>(delayCycles, 1u), cpu);
+            }
+            else
+            {
+                const uint64_t delayCycles = (static_cast<uint64_t>(cpu.gpr[4]) * kIopClockHz + 999'999ull) / 1'000'000ull;
+                cpu.offThreadDelay = std::max<uint64_t>(delayCycles, 1u);
+                cpu.yielded = true;
+                cpu.offThreadWait = true;
             }
             setV0(0);
             return true;
@@ -414,6 +430,14 @@ namespace ps2x::iop::detail
                 m_currentThread->waitId = id;
                 cpu.yielded = true;
                 setV0(0);
+            }
+            else
+            {
+                // Leave the PC on the syscall so the guest call retries after
+                // other threads have had a chance to signal this semaphore.
+                cpu.blockRetry = true;
+                cpu.offThreadWait = true;
+                cpu.yielded = true;
             }
             return true;
         }
@@ -667,6 +691,61 @@ namespace ps2x::iop::detail
         m_currentThread->wakeCycle = wakeCycle;
         m_currentThread->state = IopThreadState::Delay;
         cpu.yielded = true;
+    }
+
+    void IopKernel::collectDebugLines(std::vector<std::string> &lines) const
+    {
+        auto stateName = [](IopThreadState state) -> const char *
+        {
+            switch (state)
+            {
+            case IopThreadState::Dormant: return "dormant";
+            case IopThreadState::Ready: return "ready";
+            case IopThreadState::Running: return "running";
+            case IopThreadState::Sleep: return "sleep";
+            case IopThreadState::Delay: return "delay";
+            case IopThreadState::Semaphore: return "semaphore";
+            case IopThreadState::EventFlag: return "event";
+            case IopThreadState::Suspended: return "suspended";
+            case IopThreadState::Dead: return "dead";
+            }
+            return "?";
+        };
+
+        for (const auto &[id, thread] : m_threads)
+        {
+            std::ostringstream line;
+            line << "[IOP thread] id=" << id
+                 << ((&thread == m_currentThread) ? " current" : "")
+                 << " state=" << stateName(thread.state)
+                 << " pri=" << thread.priority
+                 << " pc=0x" << std::hex << thread.cpu.pc
+                 << " ra=0x" << thread.cpu.gpr[31]
+                 << " sp=0x" << thread.cpu.gpr[29]
+                 << std::dec << " waitId=" << thread.waitId
+                 << " wake=" << thread.wakeupCount;
+            lines.push_back(line.str());
+        }
+    }
+
+    int IopKernel::suspendCurrent() noexcept
+    {
+        if (m_currentThread == nullptr)
+            return 0;
+        const int id = m_currentThread->id;
+        m_currentThread = nullptr;
+        return id;
+    }
+
+    void IopKernel::resumeCurrent(int threadId) noexcept
+    {
+        if (threadId == 0)
+        {
+            m_currentThread = nullptr;
+            return;
+        }
+        const auto it = m_threads.find(threadId);
+        m_currentThread = it == m_threads.end() ? nullptr : &it->second;
     }
 
     IopThread *IopKernel::beginNextReady(uint64_t currentCycle)

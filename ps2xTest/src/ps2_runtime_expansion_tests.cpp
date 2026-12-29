@@ -245,6 +245,49 @@ namespace
         runtime->requestStop();
     }
 
+    // A guest loop feeding a two-packet movie to the demuxer until it is all
+    // consumed, with a sound callback that has no room the second time.
+    constexpr uint32_t kMpegRefuseMainPc = 0x00125100u;
+    constexpr uint32_t kMpegRefuseResumePc = 0x00125110u;
+    constexpr uint32_t kMpegRefuseCallbackPc = 0x00125120u;
+    constexpr uint32_t kMpegRefuseData = 0x00128000u;
+    struct MpegRefuseState
+    {
+        uint32_t position = 0u, size = 0u, calls = 0u;
+        std::vector<uint32_t> consumed, types, addresses;
+    } gMpegRefuse;
+
+    void testMpegRefuseMain(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        setRegU32(*ctx, 4, kMpegWaitHandle);
+        setRegU32(*ctx, 5, kMpegRefuseData + gMpegRefuse.position);
+        setRegU32(*ctx, 6, gMpegRefuse.size - gMpegRefuse.position);
+        setRegU32(*ctx, 7, kMpegRefuseData);
+        setRegU32(*ctx, 8, 0x1000u);
+        ctx->pc = kMpegRefuseResumePc;
+        ps2_stubs::sceMpegDemuxPssRing(rdram, ctx, runtime);
+    }
+
+    void testMpegRefuseResume(uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        gMpegRefuse.consumed.push_back(::getRegU32(ctx, 2));
+        gMpegRefuse.position += ::getRegU32(ctx, 2);
+        ctx->pc = kMpegRefuseMainPc;
+        if (gMpegRefuse.position >= gMpegRefuse.size || ++gMpegRefuse.calls == 8u)
+        {
+            ctx->pc = 0u;
+            runtime->requestStop();
+        }
+    }
+
+    void testMpegRefuseCallback(uint8_t *rdram, R5900Context *ctx, PS2Runtime *)
+    {
+        gMpegRefuse.types.push_back(Ps2FastRead32(rdram, ::getRegU32(ctx, 5)));
+        gMpegRefuse.addresses.push_back(Ps2FastRead32(rdram, ::getRegU32(ctx, 5) + 8u));
+        setRegU32(*ctx, 2, gMpegRefuse.types.size() == 2u ? 0u : 1u);
+        ctx->pc = 0u;
+    }
+
     void testMpegWaitProducer(uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
     {
         gMpegWaitStage.store(2u, std::memory_order_release);
@@ -746,6 +789,45 @@ void register_ps2_runtime_expansion_tests()
             runtime.requestStop();
         });
 
+        tc.Run("a movie packet its stream callback refuses is offered again", [](TestCase &t)
+        {
+            PS2Runtime runtime;
+            std::vector<uint8_t> rdram(PS2_RAM_SIZE, 0u);
+            ps2_stubs::resetMpegStubState();
+            ps2_stubs::notifyMpegCdStreamStart();
+            runtime.registerFunction(kMpegRefuseMainPc, testMpegRefuseMain);
+            runtime.registerFunction(kMpegRefuseResumePc, testMpegRefuseResume);
+            runtime.registerFunction(kMpegRefuseCallbackPc, testMpegRefuseCallback);
+            for (const uint32_t type : {2u, 3u})
+            {
+                R5900Context addCtx{};
+                setRegU32(addCtx, 4, kMpegWaitHandle);
+                setRegU32(addCtx, 5, type);
+                setRegU32(addCtx, 7, kMpegRefuseCallbackPc);
+                ps2_stubs::sceMpegAddStrCallback(rdram.data(), &addCtx, &runtime);
+            }
+
+            // One packet of PCM (ff a0), one of ADPCM (ff a1), 4 bytes of data each.
+            const uint8_t movie[] = {
+                0x00u, 0x00u, 0x01u, 0xBDu, 0x00u, 0x0Bu, 0x80u, 0x00u, 0x00u, 0xFFu, 0xA0u, 0x00u, 0x00u, 1u, 2u, 3u, 4u,
+                0x00u, 0x00u, 0x01u, 0xBDu, 0x00u, 0x0Bu, 0x80u, 0x00u, 0x00u, 0xFFu, 0xA1u, 0x00u, 0x00u, 5u, 6u, 7u, 8u};
+            std::memcpy(rdram.data() + kMpegRefuseData, movie, sizeof(movie));
+            gMpegRefuse = {};
+            gMpegRefuse.size = sizeof(movie);
+
+            R5900Context mainContext{};
+            mainContext.pc = kMpegRefuseMainPc;
+            runtime.eeScheduler().reset(rdram.data(), mainContext);
+            runtime.eeScheduler().run();
+
+            t.IsTrue(gMpegRefuse.consumed == std::vector<uint32_t>({17u, 17u}),
+                     "the refused packet should stay in the caller's buffer until it is taken");
+            t.IsTrue(gMpegRefuse.types == std::vector<uint32_t>({2u, 3u, 3u}),
+                     "each packet should go to the callback of its format, the refused one twice");
+            t.IsTrue(gMpegRefuse.addresses == std::vector<uint32_t>({kMpegRefuseData + 9u, kMpegRefuseData + 26u, kMpegRefuseData + 26u}),
+                     "the callback should be pointed at the packet's data");
+        });
+
         tc.Run("sceMpegGetPicture blocks as a typed scheduler wait and resumes on EOF", [](TestCase &t)
         {
             PS2Runtime runtime;
@@ -992,6 +1074,35 @@ void register_ps2_runtime_expansion_tests()
                      "sprintf should read the third variadic integer from t0 and honor %02d");
             t.Equals(getRegS32(ctx, 2), static_cast<int32_t>(rendered.size()),
                      "sprintf should return the rendered length");
+        });
+
+        tc.Run("sprintf %g reads an EE double from the full a2 register", [](TestCase &t)
+        {
+            auto render = [](uint64_t bits, uint32_t dirtyA3) -> std::string
+            {
+                PS2Runtime runtime;
+                std::vector<uint8_t> rdram(PS2_RAM_SIZE, 0u);
+                R5900Context ctx{};
+
+                constexpr uint32_t kDestAddr = 0x00002000u;
+                constexpr uint32_t kFormatAddr = 0x00002100u;
+                constexpr char kFormat[] = "%g";
+                std::memcpy(rdram.data() + kFormatAddr, kFormat, sizeof(kFormat));
+                setRegU32(ctx, 4, kDestAddr);
+                setRegU32(ctx, 5, kFormatAddr);
+                ctx.r[6] = _mm_set_epi64x(0, static_cast<int64_t>(bits));
+                setRegU32(ctx, 7, dirtyA3);
+
+                ps2_stubs::sprintf(rdram.data(), &ctx, &runtime);
+                return std::string(reinterpret_cast<const char *>(rdram.data() + kDestAddr));
+            };
+
+            t.Equals(render(0x3FF0000000000000ull, 0xDEADBEEFu), std::string("1"),
+                     "sprintf %g of 1.0 must use a2 and ignore a stale a3");
+            t.Equals(render(0x4044000000000000ull, 0xDEADBEEFu), std::string("40"),
+                     "sprintf %g of 40.0 must use a2 and ignore a stale a3");
+            t.Equals(render(0ull, 0xDEADBEEFu), std::string("0"),
+                     "sprintf %g of 0.0 must stay zero when a3 holds a leftover argument");
         });
 
         tc.Run("multiply-add matrix writes rd only when R5900 requires it", [](TestCase &t)

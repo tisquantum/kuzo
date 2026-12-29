@@ -5,11 +5,40 @@
 #include "ps2_vu1_detail.h"
 
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 
+// Set by a branch executed in the delay slot of a taken branch; the core
+// moves the PC there instead of past the delay slot (ps2_vu1_core.cpp).
+thread_local uint32_t t_vuEvilBranchPc = UINT32_MAX;
+
 namespace
 {
+    // A taken branch whose delay slot holds another taken branch: the VU runs
+    // one instruction at the first target and then goes to the second, and a
+    // link register gets the first target + 8 (PCSX2 emulates the same).
+    // Kri's VU0 collision code skips flagged strip triangles with
+    // "IBNE skip / BAL vertexTest"; taking the BAL as a normal call tested
+    // the strip-joining triangles and left invisible walls in open space.
+    uint32_t startBranch(VU1State &state, uint32_t target, uint32_t normalLink)
+    {
+        static const bool enabled = []
+        {
+            const char *value = std::getenv("PS2X_VU_DELAY_BRANCH");
+            return !(value && value[0] == '0');
+        }();
+        uint32_t link = normalLink;
+        if (enabled && state.branchPending && state.branchDelay == 0u)
+        {
+            t_vuEvilBranchPc = state.branchTarget;
+            link = state.branchTarget + 8u;
+        }
+        state.branchPending = true;
+        state.branchTarget = target;
+        state.branchDelay = 1;
+        return link;
+    }
     float vuEatan(float value)
     {
         constexpr float coefficients[] = {
@@ -91,6 +120,8 @@ void VU1Interpreter::execLower(uint32_t instr, uint8_t *vuData, uint32_t dataSiz
         addr &= (dataSize - 1);
         if (addr + 16 <= dataSize)
         {
+            if (vu1dep::memHooks() && m_unit == Unit::VU1)
+                vu1dep::memRead(addr);
             float tmp[4];
             std::memcpy(tmp, vuData + addr, 16);
             applyDest(m_state.vf[it], tmp, dest);
@@ -133,6 +164,8 @@ void VU1Interpreter::execLower(uint32_t instr, uint8_t *vuData, uint32_t dataSiz
             else
                 comp = 3;
             uint32_t v;
+            if (vu1dep::memHooks() && m_unit == Unit::VU1)
+                vu1dep::memRead(addr);
             std::memcpy(&v, vuData + addr + comp * 4, 4);
             if (it != 0)
                 m_state.vi[it] = (int32_t)(int16_t)(v & 0xFFFF);
@@ -264,9 +297,7 @@ void VU1Interpreter::execLower(uint32_t instr, uint8_t *vuData, uint32_t dataSiz
     {
         int16_t imm = IMM11(instr);
         uint32_t target = (m_state.pc + 8 + imm * 8) & pcMask;
-        m_state.branchPending = true;
-        m_state.branchTarget = target;
-        m_state.branchDelay = 1;
+        startBranch(m_state, target, 0u);
         return;
     }
     case 0x21: // BAL (Branch and link)
@@ -274,20 +305,16 @@ void VU1Interpreter::execLower(uint32_t instr, uint8_t *vuData, uint32_t dataSiz
         uint8_t it = VIT(instr);
         int16_t imm = IMM11(instr);
         uint32_t target = (m_state.pc + 8 + imm * 8) & pcMask;
+        const uint32_t link = startBranch(m_state, target, m_state.pc + 16u);
         if (it != 0)
-            m_state.vi[it] = (int32_t)((m_state.pc + 16) / 8);
-        m_state.branchPending = true;
-        m_state.branchTarget = target;
-        m_state.branchDelay = 1;
+            m_state.vi[it] = (int32_t)(link / 8u);
         return;
     }
     case 0x24: // JR
     {
         uint8_t is = VIS(instr);
         uint32_t target = ((uint32_t)(uint16_t)readBranchVi(is) * 8u) & pcMask;
-        m_state.branchPending = true;
-        m_state.branchTarget = target;
-        m_state.branchDelay = 1;
+        startBranch(m_state, target, 0u);
         return;
     }
     case 0x25: // JALR
@@ -295,11 +322,9 @@ void VU1Interpreter::execLower(uint32_t instr, uint8_t *vuData, uint32_t dataSiz
         uint8_t it = VIT(instr);
         uint8_t is = VIS(instr);
         uint32_t target = ((uint32_t)(uint16_t)readBranchVi(is) * 8u) & pcMask;
+        const uint32_t link = startBranch(m_state, target, m_state.pc + 16u);
         if (it != 0)
-            m_state.vi[it] = (int32_t)((m_state.pc + 16) / 8);
-        m_state.branchPending = true;
-        m_state.branchTarget = target;
-        m_state.branchDelay = 1;
+            m_state.vi[it] = (int32_t)(link / 8u);
         return;
     }
     case 0x28: // IBEQ
@@ -310,9 +335,7 @@ void VU1Interpreter::execLower(uint32_t instr, uint8_t *vuData, uint32_t dataSiz
         if ((int16_t)readBranchVi(is) == (int16_t)readBranchVi(it))
         {
             uint32_t target = (m_state.pc + 8 + imm * 8) & pcMask;
-            m_state.branchPending = true;
-            m_state.branchTarget = target;
-            m_state.branchDelay = 1;
+            startBranch(m_state, target, 0u);
         }
         return;
     }
@@ -324,9 +347,7 @@ void VU1Interpreter::execLower(uint32_t instr, uint8_t *vuData, uint32_t dataSiz
         if ((int16_t)readBranchVi(is) != (int16_t)readBranchVi(it))
         {
             uint32_t target = (m_state.pc + 8 + imm * 8) & pcMask;
-            m_state.branchPending = true;
-            m_state.branchTarget = target;
-            m_state.branchDelay = 1;
+            startBranch(m_state, target, 0u);
         }
         return;
     }
@@ -337,9 +358,7 @@ void VU1Interpreter::execLower(uint32_t instr, uint8_t *vuData, uint32_t dataSiz
         if ((int16_t)readBranchVi(is) < 0)
         {
             uint32_t target = (m_state.pc + 8 + imm * 8) & pcMask;
-            m_state.branchPending = true;
-            m_state.branchTarget = target;
-            m_state.branchDelay = 1;
+            startBranch(m_state, target, 0u);
         }
         return;
     }
@@ -350,9 +369,7 @@ void VU1Interpreter::execLower(uint32_t instr, uint8_t *vuData, uint32_t dataSiz
         if ((int16_t)readBranchVi(is) > 0)
         {
             uint32_t target = (m_state.pc + 8 + imm * 8) & pcMask;
-            m_state.branchPending = true;
-            m_state.branchTarget = target;
-            m_state.branchDelay = 1;
+            startBranch(m_state, target, 0u);
         }
         return;
     }
@@ -363,9 +380,7 @@ void VU1Interpreter::execLower(uint32_t instr, uint8_t *vuData, uint32_t dataSiz
         if ((int16_t)readBranchVi(is) <= 0)
         {
             uint32_t target = (m_state.pc + 8 + imm * 8) & pcMask;
-            m_state.branchPending = true;
-            m_state.branchTarget = target;
-            m_state.branchDelay = 1;
+            startBranch(m_state, target, 0u);
         }
         return;
     }
@@ -376,9 +391,7 @@ void VU1Interpreter::execLower(uint32_t instr, uint8_t *vuData, uint32_t dataSiz
         if ((int16_t)readBranchVi(is) >= 0)
         {
             uint32_t target = (m_state.pc + 8 + imm * 8) & pcMask;
-            m_state.branchPending = true;
-            m_state.branchTarget = target;
-            m_state.branchDelay = 1;
+            startBranch(m_state, target, 0u);
         }
         return;
     }
@@ -447,6 +460,8 @@ void VU1Interpreter::execLower(uint32_t instr, uint8_t *vuData, uint32_t dataSiz
                 if (addr + 16 <= dataSize)
                 {
                     float tmp[4];
+                    if (vu1dep::memHooks() && m_unit == Unit::VU1)
+                        vu1dep::memRead(addr);
                     std::memcpy(tmp, vuData + addr, 16);
                     applyDest(m_state.vf[vfT], tmp, dest);
                 }
@@ -477,6 +492,8 @@ void VU1Interpreter::execLower(uint32_t instr, uint8_t *vuData, uint32_t dataSiz
                 if (addr + 16 <= dataSize)
                 {
                     float tmp[4];
+                    if (vu1dep::memHooks() && m_unit == Unit::VU1)
+                        vu1dep::memRead(addr);
                     std::memcpy(tmp, vuData + addr, 16);
                     applyDest(m_state.vf[vfT], tmp, dest);
                 }
@@ -591,7 +608,11 @@ void VU1Interpreter::execLower(uint32_t instr, uint8_t *vuData, uint32_t dataSiz
                     else
                         comp = 3;
                     uint32_t v;
-                    std::memcpy(&v, vuData + addr + comp * 4, 4);
+                    if (vu1dep::memHooks() && m_unit == Unit::VU1)
+                        vu1dep::memRead(addr);
+                    if (vu1dep::memHooks() && m_unit == Unit::VU1)
+                vu1dep::memRead(addr);
+            std::memcpy(&v, vuData + addr + comp * 4, 4);
                     if (viT != 0)
                         m_state.vi[viT] = (int32_t)(int16_t)(v & 0xFFFF);
                 }

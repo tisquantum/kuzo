@@ -21,16 +21,20 @@ namespace ps2x::iop
             while (!suffix.empty() && suffix.front() == '/')
                 suffix.erase(suffix.begin());
 
-            const size_t semicolon = suffix.rfind(';');
-            if (semicolon == std::string::npos || semicolon + 1u == suffix.size())
-                return;
+            while (!suffix.empty())
+            {
+                const size_t semicolon = suffix.rfind(';');
+                if (semicolon == std::string::npos || semicolon + 1u == suffix.size())
+                    return;
 
-            const bool numeric = std::all_of(suffix.begin() + static_cast<std::ptrdiff_t>(semicolon + 1u),
-                                             suffix.end(),
-                                             [](unsigned char ch)
-                                             { return std::isdigit(ch) != 0; });
-            if (numeric)
+                const bool numeric = std::all_of(suffix.begin() + static_cast<std::ptrdiff_t>(semicolon + 1u),
+                                                 suffix.end(),
+                                                 [](unsigned char ch)
+                                                 { return std::isdigit(ch) != 0; });
+                if (!numeric)
+                    return;
                 suffix.erase(semicolon);
+            }
         }
     }
 

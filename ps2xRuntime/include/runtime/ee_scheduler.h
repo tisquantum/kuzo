@@ -223,6 +223,14 @@ struct EeKernelSnapshot
     uint64_t sliceEndCycle = 0;
     uint64_t nextEventCycle = 0;
     int runningThreadId = 0;
+    uint32_t enabledDmacMask = 0;
+    uint32_t latchedDmacMask = 0;
+    size_t pendingInvocations = 0;
+    uint32_t dctrl = 0;
+    uint32_t dstat = 0;
+    uint32_t vif1Chcr = 0;
+    uint32_t vif1Tadr = 0;
+    uint32_t vif1Qwc = 0;
     std::vector<EeThreadSnapshot> threads;
     std::vector<EeSemaphoreSnapshot> semaphores;
     std::vector<EeEventFlagSnapshot> eventFlags;
@@ -279,7 +287,19 @@ public:
     void requestStop();
     void postEvent(EeEvent event);
     [[nodiscard]] bool checkpointDue(uint32_t cycles = kGeneratedCheckpointCycles) noexcept;
+    // Bumped whenever generated code is told to unwind to the dispatcher, so a
+    // caller can tell "callee returned" apart from "callee suspended mid-call".
+    [[nodiscard]] uint64_t unwindSerial() const noexcept { return m_unwindSerial; }
+    void noteUnwind() noexcept { ++m_unwindSerial; }
     void accountCycles(uint32_t cycles) noexcept;
+    // The guest is about to spin at loopPc until the next vblank. Once *pc
+    // gets there, the vblank comes one period after the last one waited for,
+    // or at once if the frame took longer, instead of on a fixed grid.
+    void armVBlankWait(const uint32_t *pc, uint32_t loopPc) noexcept
+    {
+        m_vblankWaitPc = pc;
+        m_vblankWaitLoop = loopPc;
+    }
     [[nodiscard]] bool isExecutingGuest() const noexcept;
 
     // Kernel object API. All calls except postEvent/requestStop execute on the
@@ -370,6 +390,7 @@ private:
     };
 
     void assertExecutor() const;
+    void releaseInvocationStackAtDepth(const GuestThread &thread, size_t depth);
     [[nodiscard]] int allocateThreadId();
     GuestThread &acquireInvocationThread();
     void enqueueReady(GuestThread &thread, bool front = false);
@@ -420,12 +441,14 @@ private:
     int m_dmacTailOrder = 1000;
     uint32_t m_enabledIntcMask = 0xFFFFFFFFu;
     uint32_t m_enabledDmacMask = 0xFFFFFFFFu;
+    uint32_t m_latchedDmacMask = 0u;
     int m_currentThreadId = 0;
     bool m_rescheduleRequested = false;
     bool m_timeSliceExpired = false;
     bool m_insideInterrupt = false;
     uint32_t m_pendingEeTimerInterrupts = 0;
     uint64_t m_eeCycle = 0;
+    uint64_t m_unwindSerial = 0;
     uint64_t m_sliceEndCycle = kDefaultTimeSliceCycles;
     std::thread::id m_executorThread{};
     std::atomic<bool> m_running{false};
@@ -437,6 +460,7 @@ private:
     mutable std::mutex m_eventMutex;
     std::condition_variable m_eventCv;
     std::deque<EeEvent> m_events;
+    std::atomic<uint32_t> m_eventCount{0}; // m_events.size(), readable without m_eventMutex
     std::vector<ScheduledEvent> m_deadlines;
     std::deque<GuestInvocation> m_pendingInvocations;
     uint64_t m_eventSequence = 0;
@@ -449,6 +473,12 @@ private:
     uint32_t m_gsVSyncCallbackSp = 0;
     std::unordered_map<uint64_t, uint32_t> m_invocationStackTops;
     std::atomic<uint64_t> m_nextDeadlineCycle{0};
+    void pullVBlank() noexcept;
+    const uint32_t *m_vblankWaitPc = nullptr; // armed by armVBlankWait
+    uint32_t m_vblankWaitLoop = 0;
+    bool m_vblankPulled = false;
+    std::chrono::steady_clock::time_point m_lastWaitedVblank{};
+    uint64_t m_lastWaitedVblankCycle = 0;
 
     mutable std::mutex m_snapshotMutex;
     EeKernelSnapshot m_snapshot;

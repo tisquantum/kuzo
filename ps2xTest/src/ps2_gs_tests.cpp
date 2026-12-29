@@ -705,6 +705,101 @@ void register_ps2_gs_tests()
                      "sceGsSwapDBuffDc should honor a clear packet seeded from register-based trailing args");
         });
 
+        tc.Run("sceGsSwapDBuff sends the clear sprite only when the GIFtag covers it", [](TestCase &t)
+        {
+            PS2Runtime runtime;
+            t.IsTrue(runtime.memory().initialize(), "runtime memory initialize should succeed");
+
+            std::vector<uint8_t> rdram(PS2_RAM_SIZE, 0u);
+            constexpr uint32_t kEnvAddr = 0x5800u;
+            constexpr uint32_t kDBuffSize = 0x230u;
+            constexpr uint32_t kGiftag0Offset = 0x50u;
+            constexpr uint32_t kRgbaqOffset = 0xE0u + 0x20u;
+            constexpr uint32_t kStackAddr = 0xB00u;
+            constexpr uint32_t kClearColor = 0x80102030u;
+            const uint32_t kZTest = 2u;
+            const uint32_t kEnableClear = 1u;
+
+            R5900Context ctx{};
+            setRegU32(ctx, 4, kEnvAddr);
+            setRegU32(ctx, 5, 0u);
+            setRegU32(ctx, 6, 640u);
+            setRegU32(ctx, 7, 448u);
+            setRegU32(ctx, 29, kStackAddr);
+            std::memset(rdram.data() + kEnvAddr, 0xCD, kDBuffSize);
+            std::memcpy(rdram.data() + kStackAddr + 16u, &kZTest, sizeof(kZTest));
+            std::memcpy(rdram.data() + kStackAddr + 24u, &kEnableClear, sizeof(kEnableClear));
+            ps2_stubs::sceGsSetDefDBuff(rdram.data(), &ctx, &runtime);
+
+            const uint64_t rgbaq = static_cast<uint64_t>(kClearColor);
+            std::memcpy(rdram.data() + kEnvAddr + kRgbaqOffset, &rgbaq, sizeof(rgbaq));
+
+            std::memset(runtime.memory().getGSVRAM(), 0xAB, 16u);
+            std::memset(&ctx, 0, sizeof(ctx));
+            setRegU32(ctx, 4, kEnvAddr);
+            setRegU32(ctx, 5, 0u);
+            ps2_stubs::sceGsSwapDBuff(rdram.data(), &ctx, &runtime);
+
+            uint32_t pixel = 0u;
+            std::memcpy(&pixel, runtime.memory().getGSVRAM(), sizeof(pixel));
+            t.Equals(pixel, kClearColor, "sceGsSwapDBuff should send the clear sprite covered by the GIFtag");
+
+            uint64_t giftag = 0u;
+            std::memcpy(&giftag, rdram.data() + kEnvAddr + kGiftag0Offset, sizeof(giftag));
+            giftag = (giftag & ~0x7FFFull) | 8ull;
+            std::memcpy(rdram.data() + kEnvAddr + kGiftag0Offset, &giftag, sizeof(giftag));
+
+            std::memset(runtime.memory().getGSVRAM(), 0xAB, 16u);
+            std::memset(&ctx, 0, sizeof(ctx));
+            setRegU32(ctx, 4, kEnvAddr);
+            setRegU32(ctx, 5, 0u);
+            ps2_stubs::sceGsSwapDBuff(rdram.data(), &ctx, &runtime);
+
+            std::memcpy(&pixel, runtime.memory().getGSVRAM(), sizeof(pixel));
+            t.Equals(pixel, 0xABABABABu, "sceGsSwapDBuff should not clear when the GIFtag stops before the clear sprite");
+        });
+
+        tc.Run("sceGsSetDefClear writes a depth-resetting sprite packet", [](TestCase &t)
+        {
+            PS2Runtime runtime;
+            t.IsTrue(runtime.memory().initialize(), "runtime memory initialize should succeed");
+
+            std::vector<uint8_t> rdram(PS2_RAM_SIZE, 0u);
+            constexpr uint32_t kClearAddr = 0x6000u;
+            constexpr uint32_t kStackAddr = 0xC00u;
+            const uint32_t kBlue = 0x30u;
+            const uint32_t kAlpha = 0x80u;
+            const uint32_t kZ = 0x1234u;
+
+            R5900Context ctx{};
+            setRegU32(ctx, 4, kClearAddr);
+            setRegU32(ctx, 5, 2u);
+            setRegU32(ctx, 6, 0x6C0u);
+            setRegU32(ctx, 7, 0x720u);
+            setRegU32(ctx, 8, 640u);
+            setRegU32(ctx, 9, 448u);
+            setRegU32(ctx, 10, 0x10u);
+            setRegU32(ctx, 11, 0x20u);
+            setRegU32(ctx, 29, kStackAddr);
+            std::memcpy(rdram.data() + kStackAddr + 0u, &kBlue, sizeof(kBlue));
+            std::memcpy(rdram.data() + kStackAddr + 8u, &kAlpha, sizeof(kAlpha));
+            std::memcpy(rdram.data() + kStackAddr + 16u, &kZ, sizeof(kZ));
+            ps2_stubs::sceGsSetDefClear(rdram.data(), &ctx, &runtime);
+
+            uint64_t q[12]{};
+            std::memcpy(q, rdram.data() + kClearAddr, sizeof(q));
+            t.Equals(getRegU32Test(ctx, 2), 6u, "sceGsSetDefClear should return its 6 register pairs");
+            t.Equals(q[1], 0x47ull, "clear packet should start with TEST_1");
+            t.Equals(q[0], 0x30000ull, "clear sprite should pass the depth test unconditionally");
+            t.Equals(q[2], static_cast<uint64_t>(GS_PRIM_SPRITE), "clear packet should draw a sprite");
+            t.Equals(q[4], 0x80302010ull, "clear packet should carry the requested color");
+            t.Equals(q[6], (static_cast<uint64_t>(kZ) << 32) | (0x720ull << 20) | (0x6C0ull << 4),
+                     "first clear vertex should carry position and depth");
+            t.Equals(q[8], (static_cast<uint64_t>(kZ) << 32) | ((0x720ull + 448ull) << 20) | ((0x6C0ull + 640ull) << 4),
+                     "second clear vertex should cover the requested size");
+            t.Equals(q[10], 0x50000ull, "clear packet should restore the requested depth test");
+        });
+
         tc.Run("clearFramebufferContext clears the requested context even if another context is active", [](TestCase &t)
         {
             std::vector<uint8_t> vram(PS2_GS_VRAM_SIZE, 0u);
@@ -1356,6 +1451,92 @@ void register_ps2_gs_tests()
                      "latched host presentation should preserve subsequent rows without the internal 640-pixel stride");
         });
 
+        tc.Run("unset display height does not widen a valid display", [](TestCase &t)
+        {
+            std::vector<uint8_t> vram(PS2_GS_VRAM_SIZE, 0u);
+            GSRegisters regs{};
+            regs.pmode = 1ull;
+            regs.dispfb1 =
+                0ull |
+                (8ull << 9) |
+                (static_cast<uint64_t>(GS_PSM_CT32) << 15);
+            regs.display1 = (445ull << 32);
+
+            GS gs;
+            gs.init(vram.data(), static_cast<uint32_t>(vram.size()), &regs);
+
+            constexpr uint32_t kPixel = 0xFF224466u;
+            writeReferenceFramePSMCT32Pixel(vram, 0u, 8u, 100u, 20u, kPixel);
+
+            gs.latchHostPresentationFrame();
+
+            std::vector<uint8_t> latchedFrame;
+            uint32_t latchedWidth = 0u;
+            uint32_t latchedHeight = 0u;
+            t.IsTrue(gs.copyLatchedHostPresentationFrame(latchedFrame, latchedWidth, latchedHeight),
+                     "partial display env should still produce a host frame");
+            t.Equals(latchedWidth, 446u,
+                     "a valid DW should survive an unset DH");
+            t.Equals(latchedHeight, 448u,
+                     "an unset DH should fall back to the default NTSC height");
+
+            uint32_t pixel = 0u;
+            const size_t offset = (static_cast<size_t>(20u) * latchedWidth + 100u) * 4u;
+            std::memcpy(&pixel, latchedFrame.data() + offset, sizeof(pixel));
+            t.Equals(pixel, kPixel,
+                     "the partial display env should still read the framebuffer pixel");
+        });
+
+        tc.Run("display read stays inside the DISPFB buffer width", [](TestCase &t)
+        {
+            std::vector<uint8_t> vram(PS2_GS_VRAM_SIZE, 0u);
+            GSRegisters regs{};
+            regs.pmode = 1ull;
+            regs.dispfb1 =
+                0ull |
+                (8ull << 9) |
+                (static_cast<uint64_t>(GS_PSM_CT32) << 15);
+            regs.display1 =
+                (639ull << 32) |
+                (447ull << 44);
+
+            GS gs;
+            gs.init(vram.data(), static_cast<uint32_t>(vram.size()), &regs);
+
+            constexpr uint32_t kLeft = 0xFF111111u;
+            constexpr uint32_t kEdge = 0xFF222222u;
+            constexpr uint32_t kNextRow = 0xFF333333u;
+            writeReferenceFramePSMCT32Pixel(vram, 0u, 8u, 0u, 0u, kLeft);
+            writeReferenceFramePSMCT32Pixel(vram, 0u, 8u, 511u, 0u, kEdge);
+            writeReferenceFramePSMCT32Pixel(vram, 0u, 8u, 0u, 32u, kNextRow);
+
+            gs.latchHostPresentationFrame();
+
+            std::vector<uint8_t> latchedFrame;
+            uint32_t latchedWidth = 0u;
+            uint32_t latchedHeight = 0u;
+            t.IsTrue(gs.copyLatchedHostPresentationFrame(latchedFrame, latchedWidth, latchedHeight),
+                     "a 640-wide display of a 512-wide buffer should still present");
+            t.Equals(latchedWidth, 512u,
+                     "presentation width should stop at the DISPFB buffer width");
+            t.Equals(latchedHeight, 448u,
+                     "clamping the buffer width should keep the display height");
+
+            auto pixelAt = [&](uint32_t x, uint32_t y) -> uint32_t
+            {
+                uint32_t pixel = 0u;
+                const size_t offset = (static_cast<size_t>(y) * latchedWidth + x) * 4u;
+                std::memcpy(&pixel, latchedFrame.data() + offset, sizeof(pixel));
+                return pixel;
+            };
+            t.Equals(pixelAt(0u, 0u), kLeft,
+                     "the left edge of a 512-wide buffer should stay in place");
+            t.Equals(pixelAt(511u, 0u), kEdge,
+                     "the last pixel of the buffer should be the last presented pixel");
+            t.Equals(pixelAt(0u, 32u), kNextRow,
+                     "the next page row should stay on its own scanline");
+        });
+
         tc.Run("latched host presentation reads preferred CT32 source with GS swizzle", [](TestCase &t)
         {
             std::vector<uint8_t> vram(PS2_GS_VRAM_SIZE, 0u);
@@ -1762,6 +1943,62 @@ void register_ps2_gs_tests()
 
             t.Equals(regs.dispfb1, dispfb1, "A+D should write GS DISPFB1");
             t.Equals(regs.display1, display1, "A+D should write GS DISPLAY1");
+        });
+
+        tc.Run("GS depth test is disabled when ZTE is clear", [](TestCase &t)
+        {
+            constexpr uint32_t kInitialFramebuffer = 0xAB030201u;
+            constexpr uint32_t kInitialDepth = 0x11111111u;
+
+            const GsPixelTestResult drawn =
+                drawGsPixelForTests(GS_PSM_CT32, 0ull, false,
+                                    kInitialFramebuffer, kInitialDepth, 0x80u);
+            t.Equals(drawn.framebuffer, 0x80563412u,
+                     "ZTE=0 should still write the framebuffer");
+            t.Equals(drawn.depth, kInitialDepth,
+                     "ZTE=0 should not update the depth buffer");
+        });
+
+        tc.Run("GIF PACKED XYZ2 keeps a full 32-bit Z", [](TestCase &t)
+        {
+            constexpr uint32_t kDepthBlock = 32u;
+            constexpr uint32_t kInitialDepth = 0x00008000u;
+            constexpr uint32_t kVertexZ = 0xFFFFFFFFu;
+
+            std::vector<uint8_t> vram(PS2_GS_VRAM_SIZE, 0u);
+            GS gs;
+            gs.init(vram.data(), static_cast<uint32_t>(vram.size()), nullptr);
+            gs.WriteVram(GS_PSM_Z32, kDepthBlock, 1u, 0u, 0u, kInitialDepth);
+
+            const uint64_t frame = (1ull << 16);
+            const uint64_t zbuf = 1ull;
+            const uint64_t test = (1ull << 16) | (2ull << 17);
+            const uint64_t rgbaq =
+                (0x12ull << 0) |
+                (0x34ull << 8) |
+                (0x56ull << 16) |
+                (0x80ull << 24) |
+                (0x3F800000ull << 32);
+
+            gs.writeRegister(GS_REG_FRAME_1, frame);
+            gs.writeRegister(GS_REG_ZBUF_1, zbuf);
+            gs.writeRegister(GS_REG_SCISSOR_1, 0ull);
+            gs.writeRegister(GS_REG_TEST_1, test);
+            gs.writeRegister(GS_REG_PRIM, static_cast<uint64_t>(GS_PRIM_POINT));
+            gs.writeRegister(GS_REG_RGBAQ, rgbaq);
+
+            std::vector<uint8_t> packet;
+            appendU64(packet, makeGifTag(1u, GIF_FMT_PACKED, 1u, true));
+            appendU64(packet, 0x05ull);
+            appendU64(packet, 0ull);
+            appendU64(packet, kVertexZ);
+
+            gs.processGIFPacket(packet.data(), static_cast<uint32_t>(packet.size()));
+
+            t.Equals(gs.ReadVram(GS_PSM_CT32, 0u, 1u, 0u, 0u), 0x80563412u,
+                     "a packed Z of 0xFFFFFFFF should pass GEQUAL against 0x8000");
+            t.Equals(gs.ReadVram(GS_PSM_Z32, kDepthBlock, 1u, 0u, 0u), kVertexZ,
+                     "packed XYZ2 should store all 32 depth bits");
         });
 
         tc.Run("GIF PACKED A+D writes DISPFB2 and DISPLAY2 privileged registers", [](TestCase &t)
@@ -4194,7 +4431,8 @@ void register_ps2_gs_tests()
                      "VSync callback should receive a positive tick value");
             t.Equals(g_gsSyncCallbackGp.load(std::memory_order_acquire), kGsCallbackGp,
                      "callback invocation should preserve the registered GP");
-            t.IsTrue(g_gsSyncCallbackSp.load(std::memory_order_acquire) >= 0x01F00000u,
+            const uint32_t callbackSp = g_gsSyncCallbackSp.load(std::memory_order_acquire);
+            t.IsTrue(callbackSp >= 0x00030000u && callbackSp < 0x00080000u,
                      "callback invocation should use the reserved async stack pool");
             t.IsTrue(g_gsSyncCallbackSp.load(std::memory_order_acquire) != kGsCallbackCallerSp,
                      "callback invocation must not reuse the caller stack");

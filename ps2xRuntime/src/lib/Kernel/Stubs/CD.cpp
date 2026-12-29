@@ -204,6 +204,21 @@ namespace ps2_stubs
         return snapshot;
     }
 
+    bool readPseudoCdSectors(uint32_t lbn, uint32_t sectors, uint8_t *dst)
+    {
+        for (const auto &[key, entry] : g_cdFilesByKey)
+        {
+            if (lbn < entry.baseLbn || lbn >= entry.baseLbn + entry.sectors)
+            {
+                continue;
+            }
+
+            const uint64_t offset = static_cast<uint64_t>(lbn - entry.baseLbn) * kCdSectorSize;
+            return readHostRange(entry.hostPath, entry.hostOffset + offset, dst, static_cast<size_t>(sectors) * kCdSectorSize);
+        }
+        return false;
+    }
+
     void sceCdRead(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         const uint32_t a0 = getRegU32(ctx, 4); // usually lbn
@@ -717,6 +732,26 @@ namespace ps2_stubs
             setReturnS32(ctx, static_cast<int32_t>(state.sectorsRead));
         }
 
+        // A real drive keeps streaming whatever sectors follow the file on disc,
+        // so a request that runs past the last sector is still satisfied in full.
+        // Games size their final read in whole chunks and loop until it is filled;
+        // returning 0 there spins them forever.
+        void padCdStreamPastEnd(uint8_t *rdram, CdStReadContinuation &state)
+        {
+            while (state.sectorsRead < state.requestedSectors)
+            {
+                const uint64_t destination64 = static_cast<uint64_t>(state.buffer) +
+                                               static_cast<uint64_t>(state.sectorsRead) * kCdSectorSize;
+                const uint32_t offset = static_cast<uint32_t>(destination64) & PS2_RAM_MASK;
+                if (static_cast<size_t>(offset) + kCdSectorSize > PS2_RAM_SIZE)
+                {
+                    return;
+                }
+                std::memset(rdram + offset, 0, kCdSectorSize);
+                ++state.sectorsRead;
+            }
+        }
+
         void continueCdStRead(uint8_t *rdram,
                               R5900Context *ctx,
                               PS2Runtime *runtime,
@@ -755,6 +790,7 @@ namespace ps2_stubs
                     if (atEnd || (g_cdStreamingEndLbn != 0xFFFFFFFFu && g_cdStreamingLbn >= g_cdStreamingEndLbn))
                     {
                         notifyMpegCdStreamEof(runtime);
+                        padCdStreamPastEnd(rdram, state);
                     }
                     finishCdStRead(rdram, ctx, state, 0);
                     return;
@@ -837,8 +873,14 @@ namespace ps2_stubs
                     ++g_cdStReadTraceCount;
                 }
 
-                if (state.sectorsRead >= state.requestedSectors || hitStreamEnd)
+                if (state.sectorsRead >= state.requestedSectors)
                 {
+                    finishCdStRead(rdram, ctx, state, 0);
+                    return;
+                }
+                if (hitStreamEnd)
+                {
+                    padCdStreamPastEnd(rdram, state);
                     finishCdStRead(rdram, ctx, state, 0);
                     return;
                 }
@@ -896,6 +938,9 @@ namespace ps2_stubs
             if (g_cdStreamingEndLbn != 0xFFFFFFFFu && g_cdStreamingLbn >= g_cdStreamingEndLbn)
             {
                 notifyMpegCdStreamEof(runtime);
+                padCdStreamPastEnd(rdram, state);
+                setReturnS32(ctx, static_cast<int32_t>(state.sectorsRead));
+                return;
             }
             setReturnS32(ctx, 0);
             return;

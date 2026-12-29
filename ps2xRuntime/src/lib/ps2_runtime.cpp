@@ -1,15 +1,25 @@
 #include "ps2_runtime.h"
+#include "ps2_vu1_stage.h"
 #include "ps2_log.h"
+#include "ps2_profiler.h"
+#include <map>
 #include "ps2_stubs.h"
 #include "ps2_syscalls.h"
 #include "game_overrides.h"
 #include "ps2_runtime_macros.h"
 #include "runtime/gs/gs_frontend.h"
+#include "runtime/gs/gs_gpu.h"
+#include "runtime/ps2_settings.h"
+#include "runtime/ps2_sound.h"
+#include "runtime/ps2_input.h"
+#include "runtime/ps2_screenshot.h"
 #include "runtime/ee_scheduler.h"
 #include "ThreadNaming.h"
 #include "Kernel/Stubs/Audio.h"
+#include "Kernel/Syscalls/Helpers/State.h"
 #include "Kernel/Stubs/GS.h"
 #include "Kernel/Stubs/MPEG.h"
+#include "Kernel/Stubs/CD.h"
 #include "ps2_host_backend.h"
 #include "ps2_iop_host.h"
 #include "ps2x/iop/iop_subsystem.h"
@@ -19,11 +29,14 @@
 #include <fstream>
 #include <algorithm>
 #include <array>
+#include <iterator>
 #include <cstring>
 #include <limits>
 #include <chrono>
 #include <atomic>
 #include <thread>
+#include <mutex>
+#include <immintrin.h>
 #include <unordered_map>
 #include <sstream>
 
@@ -32,10 +45,184 @@ namespace ps2_stubs
     void resetSifState();
 }
 
+namespace
+{
+// IOP cycles run on their own core. The EE only posts a counter. It waits at a
+// SIF, RPC, or IOP-memory boundary, and that wait is a pair of loads when the
+// pump is already caught up. A mutex on the post made the EE spend the frame
+// taking the lock.
+struct IopPump
+{
+    std::mutex startMu;
+    std::thread thread;
+    std::atomic<ps2x::iop::IopSubsystem *> iop{nullptr};
+    alignas(64) std::atomic<uint64_t> posted{0};
+    alignas(64) std::atomic<uint64_t> consumed{0};
+    alignas(64) std::atomic<uint32_t> busy{0};
+    alignas(64) std::atomic<bool> stop{false};
+    // The EE is waiting in flush(): skip the rest of the pause below.
+    alignas(64) std::atomic<bool> urgent{false};
+    std::atomic<bool> started{false};
+
+    void loop()
+    {
+        // A pause between checks, with no load of the posted counter. Reading
+        // it on every pause pulled that line off the EE. A couple thousand
+        // pauses is well under the few hundred EE cycles the pad and SIF
+        // paths will tolerate.
+        uint32_t quiet = 0u;
+        for (;;)
+        {
+            if (stop.load(std::memory_order_acquire))
+                return;
+            if (quiet != 0u)
+            {
+                _mm_pause();
+                if (++quiet < 2048u && !urgent.load(std::memory_order_relaxed))
+                    continue;
+                quiet = 0u;
+            }
+            ps2x::iop::IopSubsystem *subsystem = iop.load(std::memory_order_acquire);
+            const uint64_t target = posted.load(std::memory_order_acquire);
+            const uint64_t done = consumed.load(std::memory_order_relaxed);
+            if (!subsystem || target <= done)
+            {
+                quiet = 1u;
+                continue;
+            }
+            quiet = 0u;
+            busy.store(1u, std::memory_order_release);
+            subsystem = iop.load(std::memory_order_acquire);
+            const uint64_t batchTarget = posted.load(std::memory_order_acquire);
+            const uint64_t batchDone = consumed.load(std::memory_order_relaxed);
+            if (subsystem && batchTarget > batchDone && !stop.load(std::memory_order_acquire))
+            {
+                tlsInPump() = true;
+                subsystem->runEeCycles(batchTarget - batchDone);
+                tlsInPump() = false;
+                consumed.store(batchTarget, std::memory_order_release);
+            }
+            busy.store(0u, std::memory_order_release);
+        }
+    }
+
+    static bool &tlsInPump()
+    {
+        static thread_local bool inPump = false;
+        return inPump;
+    }
+
+    void ensure()
+    {
+        if (started.load(std::memory_order_acquire))
+            return;
+        std::lock_guard lock(startMu);
+        if (thread.joinable())
+        {
+            started.store(true, std::memory_order_release);
+            return;
+        }
+        stop.store(false, std::memory_order_release);
+        thread = std::thread([this] { loop(); });
+        started.store(true, std::memory_order_release);
+    }
+
+    void defer(ps2x::iop::IopSubsystem *subsystem, uint64_t cycles)
+    {
+        if (!subsystem || cycles == 0u)
+            return;
+        if (tlsInPump())
+        {
+            subsystem->runEeCycles(cycles);
+            return;
+        }
+        ensure();
+        if (iop.load(std::memory_order_relaxed) != subsystem)
+            iop.store(subsystem, std::memory_order_release);
+        // Posted in chunks: an atomic add per scheduler checkpoint (a few
+        // dozen cycles) showed up on the EE thread. flush() posts the rest.
+        uint64_t &local = tlsPending();
+        local += cycles;
+        if (local >= kPostChunk)
+        {
+            posted.fetch_add(local, std::memory_order_release);
+            local = 0u;
+        }
+    }
+
+    static constexpr uint64_t kPostChunk = 1024u; // EE cycles, ~3.4 us
+
+    static uint64_t &tlsPending()
+    {
+        static thread_local uint64_t pending = 0u;
+        return pending;
+    }
+
+    void flush()
+    {
+        if (tlsInPump())
+            return;
+        if (!iop.load(std::memory_order_acquire))
+        {
+            // Nothing runs the IOP: cycles left from a runtime that has shut
+            // down would never be consumed.
+            tlsPending() = 0u;
+            return;
+        }
+        if (uint64_t &local = tlsPending(); local != 0u)
+        {
+            posted.fetch_add(local, std::memory_order_release);
+            local = 0u;
+        }
+        const uint64_t target = posted.load(std::memory_order_acquire);
+        if (consumed.load(std::memory_order_acquire) >= target && busy.load(std::memory_order_acquire) == 0u)
+            return;
+        struct Urgent
+        {
+            std::atomic<bool> &flag;
+            explicit Urgent(std::atomic<bool> &f) : flag(f) { flag.store(true, std::memory_order_relaxed); }
+            ~Urgent() { flag.store(false, std::memory_order_relaxed); }
+        } hurry(urgent);
+        while (busy.load(std::memory_order_acquire) != 0u ||
+               consumed.load(std::memory_order_acquire) < target)
+            _mm_pause();
+    }
+
+    void shutdown()
+    {
+        stop.store(true, std::memory_order_release);
+        std::thread exiting;
+        {
+            std::lock_guard lock(startMu);
+            if (thread.joinable())
+                exiting = std::move(thread);
+            started.store(false, std::memory_order_release);
+        }
+        if (exiting.joinable())
+            exiting.join();
+        stop.store(false, std::memory_order_release);
+        posted.store(0u, std::memory_order_relaxed);
+        consumed.store(0u, std::memory_order_relaxed);
+        busy.store(0u, std::memory_order_relaxed);
+        iop.store(nullptr, std::memory_order_release);
+    }
+};
+
+IopPump &iopPump()
+{
+    static IopPump pump;
+    return pump;
+}
+}
+
 #define ELF_MAGIC 0x464C457F // "\x7FELF" in little endian
 #define ET_EXEC 2            // Executable file
 #define EM_MIPS 8            // MIPS architecture
 #define PT_LOAD 1            // Loadable segment
+
+#if defined(_WIN32)
+double ps2xDisplayAspect(); // gs_vk.cpp
+#endif
 
 static constexpr int FB_WIDTH = 640;
 static constexpr int FB_HEIGHT = 512;
@@ -373,6 +560,123 @@ namespace
     }
 }
 
+void ps2xRequestGsTraceDump();
+uint64_t ps2xGsDrawCount();
+
+namespace ps2_stubs
+{
+    std::string describeMpegStateForDiagnostics();
+}
+
+namespace
+{
+    const char *eeWaitReasonName(EeWaitReason reason)
+    {
+        switch (reason)
+        {
+        case EeWaitReason::None: return "none";
+        case EeWaitReason::Sleep: return "sleep";
+        case EeWaitReason::Semaphore: return "sema";
+        case EeWaitReason::EventFlag: return "eventflag";
+        case EeWaitReason::VSync: return "vsync";
+        case EeWaitReason::External: return "external";
+        case EeWaitReason::Mpeg: return "mpeg";
+        }
+        return "?";
+    }
+
+    const char *eeThreadStatusName(EeThreadStatus status)
+    {
+        switch (status)
+        {
+        case EeThreadStatus::Running: return "running";
+        case EeThreadStatus::Ready: return "ready";
+        case EeThreadStatus::Waiting: return "waiting";
+        case EeThreadStatus::WaitingSuspended: return "wait-susp";
+        case EeThreadStatus::Suspended: return "suspended";
+        case EeThreadStatus::Dormant: return "dormant";
+        }
+        return "?";
+    }
+
+    void writeEeStallDiagnostics(PS2Runtime &runtime, const char *reason)
+    {
+        const EeKernelSnapshot snapshot = runtime.eeScheduler().snapshot();
+        std::ostringstream out;
+        out << "[ee:stall] reason=" << reason
+            << " vsync=" << runtime.eeScheduler().currentVSyncTick()
+            << " gsDraws=" << ps2xGsDrawCount()
+            << " running=" << snapshot.runningThreadId << '\n';
+        for (const EeThreadSnapshot &thread : snapshot.threads)
+        {
+            out << "  thread " << thread.id
+                << ' ' << eeThreadStatusName(thread.status)
+                << " wait=" << eeWaitReasonName(thread.waitReason) << '/' << thread.waitId
+                << " prio=" << thread.currentPriority
+                << std::hex
+                << " pc=0x" << thread.pc
+                << " ra=0x" << thread.ra
+                << " entry=0x" << thread.entry
+                << std::dec
+                << " wakeups=" << thread.wakeupCount
+                << " depth=" << thread.invocationDepth << '\n';
+        }
+        for (const EeSemaphoreSnapshot &sema : snapshot.semaphores)
+        {
+            if (sema.waiters != 0u)
+                out << "  sema " << sema.id << " count=" << sema.count << '/' << sema.maxCount
+                    << " waiters=" << sema.waiters << '\n';
+        }
+        out << std::hex
+            << "dmac enabled=0x" << snapshot.enabledDmacMask
+            << " latched=0x" << snapshot.latchedDmacMask
+            << " pendingIrqs=" << std::dec << snapshot.pendingInvocations << std::hex
+            << " D_CTRL=0x" << snapshot.dctrl
+            << " D_STAT=0x" << snapshot.dstat
+            << " D1_CHCR=0x" << snapshot.vif1Chcr
+            << " D1_TADR=0x" << snapshot.vif1Tadr
+            << " D1_QWC=0x" << snapshot.vif1Qwc
+            << std::dec << '\n';
+        const ps2_stubs::CdDebugSnapshot cd = ps2_stubs::getCdDebugSnapshot();
+        out << "cd streamLbn=0x" << std::hex << cd.streamingLbn
+            << " streamEnd=0x" << cd.streamingEndLbn << std::dec
+            << " lastError=" << cd.lastError << '\n';
+        out << ps2_stubs::describeMpegStateForDiagnostics();
+        std::cerr << out.str() << std::flush;
+
+        std::error_code ec;
+        std::filesystem::create_directories("ps2_debug_dumps", ec);
+        std::ofstream file("ps2_debug_dumps/ee_threads_" +
+                               std::to_string(runtime.eeScheduler().currentVSyncTick()) + ".txt",
+                           std::ios::out | std::ios::trunc);
+        if (file)
+            file << out.str();
+
+        const std::string vu1Prefix = "ps2_debug_dumps/vu1_" +
+                                      std::to_string(runtime.eeScheduler().currentVSyncTick());
+        std::ofstream(vu1Prefix + "_code.bin", std::ios::binary)
+            .write(reinterpret_cast<const char *>(runtime.memory().getVU1Code()), PS2_VU1_CODE_SIZE);
+        std::ofstream(vu1Prefix + "_data.bin", std::ios::binary)
+            .write(reinterpret_cast<const char *>(runtime.memory().getVU1Data()), PS2_VU1_DATA_SIZE);
+        const std::string vu0Prefix = "ps2_debug_dumps/vu0_" +
+                                      std::to_string(runtime.eeScheduler().currentVSyncTick());
+        std::ofstream(vu0Prefix + "_code.bin", std::ios::binary)
+            .write(reinterpret_cast<const char *>(runtime.memory().getVU0Code()), PS2_VU0_CODE_SIZE);
+        std::ofstream(vu0Prefix + "_data.bin", std::ios::binary)
+            .write(reinterpret_cast<const char *>(runtime.memory().getVU0Data()), PS2_VU0_DATA_SIZE);
+    }
+
+    bool eeStallDumpEnabled()
+    {
+        static const bool enabled = []
+        {
+            const char *value = std::getenv("PS2X_STALL_DUMP");
+            return value && value[0] != '\0' && value[0] != '0';
+        }();
+        return enabled;
+    }
+}
+
 static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint32_t &outHeight)
 {
     static uint64_t s_lastPresentationTick = std::numeric_limits<uint64_t>::max();
@@ -383,6 +687,7 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
     static uint32_t s_lastWidth = 0u;
     static uint32_t s_lastHeight = 0u;
     static bool s_hasUploadedFrame = false;
+    static bool s_vulkanPresented = false;
     static std::vector<uint8_t> s_scratch;
     static std::vector<uint8_t> s_uploadBuffer(DEFAULT_FB_SIZE, 0u);
 
@@ -393,6 +698,20 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
         rt->gs().latchHostPresentationFrame();
         s_lastPresentationTick = currentTick;
         s_hasLatchedInitialFrame = true;
+        s_vulkanPresented = GsGpuPresented();
+        if (s_vulkanPresented)
+        {
+            outWidth = (s_lastWidth != 0u) ? s_lastWidth : FB_WIDTH;
+            outHeight = (s_lastHeight != 0u) ? s_lastHeight : DEFAULT_DISPLAY_HEIGHT;
+            return;
+        }
+    }
+    else if (s_vulkanPresented)
+    {
+        GsGpuNotePresented();
+        outWidth = (s_lastWidth != 0u) ? s_lastWidth : FB_WIDTH;
+        outHeight = (s_lastHeight != 0u) ? s_lastHeight : DEFAULT_DISPLAY_HEIGHT;
+        return;
     }
     else if (s_hasUploadedFrame)
     {
@@ -414,14 +733,17 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
                                                    &sourceFbp,
                                                    &usedPreferredDisplaySource))
     {
-        Image blank = GenImageColor(FB_WIDTH, FB_HEIGHT, MAGENTA);
-        UpdateTexture(tex, blank.data);
-        UnloadImage(blank);
-        outWidth = FB_WIDTH;
-        outHeight = DEFAULT_DISPLAY_HEIGHT;
+        if (!s_hasUploadedFrame)
+        {
+            Image blank = GenImageColor(FB_WIDTH, FB_HEIGHT, MAGENTA);
+            UpdateTexture(tex, blank.data);
+            UnloadImage(blank);
+            s_hasUploadedFrame = true;
+        }
+        outWidth = (s_lastWidth != 0u) ? s_lastWidth : FB_WIDTH;
+        outHeight = (s_lastHeight != 0u) ? s_lastHeight : DEFAULT_DISPLAY_HEIGHT;
         s_lastWidth = outWidth;
         s_lastHeight = outHeight;
-        s_hasUploadedFrame = true;
         return;
     }
 
@@ -503,8 +825,7 @@ PS2Runtime::PS2Runtime()
     m_guestHeapLimit = std::min(kGuestHeapHardLimit, PS2_RAM_SIZE);
     m_guestHeapSuggestedBase = kGuestHeapDefaultBase;
     m_guestHeapConfigured = false;
-    m_asyncCallbackStackFloor = std::min(kGuestHeapHardLimit, PS2_RAM_SIZE);
-    m_asyncCallbackStackTop = PS2_RAM_SIZE;
+    resetAsyncCallbackStacks();
 }
 
 void PS2Runtime::setDebugUiCallbacks(DebugUiCallback initCallback,
@@ -529,6 +850,7 @@ PS2Runtime::~PS2Runtime()
     try
     {
         requestStop();
+        iopPump().shutdown();
         m_iopSubsystem.reset();
         m_iopHost.reset();
 #if defined(PLATFORM_VITA)
@@ -537,6 +859,7 @@ PS2Runtime::~PS2Runtime()
 #else
         if (IsAudioDeviceReady())
         {
+            ps2x::sound::stop();
             CloseAudioDevice();
             m_audioBackend.setAudioReady(false);
         }
@@ -566,34 +889,40 @@ PS2Runtime::~PS2Runtime()
 
 ps2x::iop::ModuleLoadResult PS2Runtime::loadIopModule(std::string_view path, const void *arguments, uint32_t argumentSize)
 {
+    iopPump().flush();
     auto scope = m_iopHost->enterCall(nullptr, m_memory.getRDRAM());
     return m_iopSubsystem->loadModule(path, arguments, argumentSize);
 }
 
 ps2x::iop::ModuleLoadResult PS2Runtime::loadIopModuleBuffer(uint32_t guestAddress, const void *arguments, uint32_t argumentSize)
 {
+    iopPump().flush();
     auto scope = m_iopHost->enterCall(nullptr, m_memory.getRDRAM());
     return m_iopSubsystem->loadModuleBuffer(guestAddress, arguments, argumentSize);
 }
 
 bool PS2Runtime::stopIopModule(int32_t moduleId, int32_t *result)
 {
+    iopPump().flush();
     auto scope = m_iopHost->enterCall(nullptr, m_memory.getRDRAM());
     return m_iopSubsystem->stopModule(moduleId, result);
 }
 
 ps2x::iop::RpcAbi PS2Runtime::selectIopRpcAbi(const ps2x::iop::RpcAbiRequest &request) const
 {
+    iopPump().flush();
     return m_iopSubsystem->selectRpcAbi(request);
 }
 
 bool PS2Runtime::canBindIopRpc(uint32_t sid) const noexcept
 {
+    iopPump().flush();
     return m_iopSubsystem->canBindRpc(sid);
 }
 
 ps2x::iop::RpcResult PS2Runtime::handleIopRpc(uint8_t *rdram, R5900Context *ctx, ps2x::iop::RpcRequest request)
 {
+    iopPump().flush();
     auto scope = m_iopHost->enterCall(ctx, rdram);
     request.callToken = scope.token();
     return m_iopSubsystem->handleRpc(request);
@@ -601,47 +930,58 @@ ps2x::iop::RpcResult PS2Runtime::handleIopRpc(uint8_t *rdram, R5900Context *ctx,
 
 void PS2Runtime::notifyIopSifTransfer(uint8_t *rdram, const ps2x::iop::SifTransfer &transfer)
 {
+    iopPump().flush();
     auto scope = m_iopHost->enterCall(nullptr, rdram);
     m_iopSubsystem->onSifTransfer(transfer);
 }
 
 void PS2Runtime::advanceIopEeCycles(uint64_t eeCycles) noexcept
 {
-    m_iopSubsystem->runEeCycles(eeCycles);
+    // Posted, not run here. The pump drains it on another core. Callers that
+    // read an IOP result flush first, and that flush does not take a lock.
+    if (m_iopSubsystem)
+        iopPump().defer(m_iopSubsystem.get(), eeCycles);
 }
 
 void PS2Runtime::resetIop()
 {
+    iopPump().flush();
     m_iopSubsystem->reset();
 }
 
 ps2x::iop::DebugSnapshot PS2Runtime::iopDebugSnapshot() const
 {
+    iopPump().flush();
     return m_iopSubsystem->debugSnapshot();
 }
 
 uint32_t PS2Runtime::allocateIopMemory(uint32_t size, uint32_t alignment)
 {
+    iopPump().flush();
     return m_iopSubsystem ? m_iopSubsystem->allocateMemory(size, alignment) : 0u;
 }
 
 bool PS2Runtime::freeIopMemory(uint32_t address)
 {
+    iopPump().flush();
     return m_iopSubsystem && m_iopSubsystem->freeMemory(address);
 }
 
 bool PS2Runtime::readIopMemory(uint32_t address, void *destination, size_t size) const
 {
+    iopPump().flush();
     return m_iopSubsystem && m_iopSubsystem->readMemory(address, destination, size);
 }
 
 bool PS2Runtime::writeIopMemory(uint32_t address, const void *source, size_t size)
 {
+    iopPump().flush();
     return m_iopSubsystem && m_iopSubsystem->writeMemory(address, source, size);
 }
 
 bool PS2Runtime::zeroIopMemory(uint32_t address, size_t size)
 {
+    iopPump().flush();
     return m_iopSubsystem && m_iopSubsystem->zeroMemory(address, size);
 }
 
@@ -686,6 +1026,39 @@ bool PS2Runtime::syncCoreSubsystems()
                                          (cpuContext->vu0_vpu_stat & ~0x0600u) |
                                          (m_vu1.state().stoppedByD ? 0x0200u : 0u) |
                                          (m_vu1.state().stoppedByT ? 0x0400u : 0u); });
+    {
+        // The VU1 stage runs programs ahead on its own threads (ps2_vu1_spec.cpp)
+        // and commits them into m_vu1.
+        const auto context = [this]()
+        {
+            R5900Context *cpuContext = m_eeScheduler ? m_eeScheduler->currentContext() : nullptr;
+            return cpuContext ? cpuContext : &m_cpuContext;
+        };
+        vu1stage::Host host;
+        host.vu1 = &m_vu1;
+        host.gs = &m_gs;
+        host.haltBitsEnabled = [context]() { return (context()->vu0_fbrst & ((1u << 10) | (1u << 11))) != 0u; };
+        host.programEnded = [context]() { context()->vu0_vpu_stat &= ~0x0600u; };
+        vu1stage::setHost(std::move(host));
+    }
+    m_memory.setVu0MscalCallback([this](uint32_t startPC, uint32_t itop)
+                                 {
+                                     R5900Context *cpuContext = m_eeScheduler ? m_eeScheduler->currentContext() : nullptr;
+                                     if (!cpuContext)
+                                     {
+                                         cpuContext = &m_cpuContext;
+                                     }
+                                     cpuContext->vu0_itop = itop;
+                                     executeVU0Microprogram(nullptr, cpuContext, startPC & (PS2_VU0_CODE_SIZE - 1u), 65536); });
+    m_memory.setVu0MscntCallback([this](uint32_t itop)
+                                 {
+                                     R5900Context *cpuContext = m_eeScheduler ? m_eeScheduler->currentContext() : nullptr;
+                                     if (!cpuContext)
+                                     {
+                                         cpuContext = &m_cpuContext;
+                                     }
+                                     cpuContext->vu0_itop = itop;
+                                     executeVU0Microprogram(nullptr, cpuContext, cpuContext->vu0_tpc & (PS2_VU0_CODE_SIZE - 1u), 65536); });
     m_memory.setVu1MscntCallback([this](uint32_t top, uint32_t itop)
                                  {
                                      R5900Context *cpuContext = m_eeScheduler ? m_eeScheduler->currentContext() : nullptr;
@@ -732,11 +1105,19 @@ bool PS2Runtime::initialize(const char *title)
         InitWindow(HOST_WINDOW_WIDTH, HOST_WINDOW_HEIGHT, title); // raylib vita does not support audio
 #else
         SetConfigFlags(FLAG_WINDOW_RESIZABLE);
-        InitWindow(HOST_WINDOW_WIDTH, HOST_WINDOW_HEIGHT, title);
+        int windowWidth = HOST_WINDOW_WIDTH;
+#if defined(_WIN32)
+        // A wider display aspect (PS2X_ASPECT) opens a window of that shape.
+        windowWidth = std::max(windowWidth, static_cast<int>(HOST_WINDOW_HEIGHT * ps2xDisplayAspect() + 0.5));
+#endif
+        InitWindow(windowWidth, HOST_WINDOW_HEIGHT, title);
+        SetExitKey(KEY_NULL); // Esc is a game key
         InitAudioDevice();
         m_audioBackend.setAudioReady(IsAudioDeviceReady());
+        ps2x::sound::start();
 #endif
-        SetTargetFPS(60);
+        SetTargetFPS(0);
+        GsGpuSetHostWindow(GetWindowHandle());
         if (m_debugUiInitCallback)
         {
             m_debugUiInitCallback(*this, m_debugUiUserData);
@@ -969,12 +1350,7 @@ bool PS2Runtime::loadELF(const std::string &elfPath)
             m_guestHeapLimit = hardLimit;
         }
     }
-    {
-        std::lock_guard<std::mutex> lock(m_asyncCallbackStackMutex);
-        const uint32_t hardLimit = std::min(kGuestHeapHardLimit, PS2_RAM_SIZE);
-        m_asyncCallbackStackFloor = std::min(std::max(hardLimit, suggestedHeapBase), PS2_RAM_SIZE);
-        m_asyncCallbackStackTop = PS2_RAM_SIZE;
-    }
+    resetAsyncCallbackStacks();
 
     LoadedModule module;
     module.name = elfPath.substr(elfPath.find_last_of("/\\") + 1);
@@ -1001,6 +1377,7 @@ bool PS2Runtime::loadELF(const std::string &elfPath)
         return false;
     }
 
+    iopPump().flush();
     m_iopSubsystem->reset();
 
     ps2_game_overrides::applyMatching(*this,
@@ -1342,6 +1719,23 @@ void PS2Runtime::reportMissingFunction(uint8_t *rdram,
     }
 }
 
+// Opt-in: PS2X_WATCH_CALLS=0x1008d8,0x2a5f20 logs each transfer to those guest functions.
+static const std::vector<uint32_t> g_watchedCalls = []
+{
+    std::vector<uint32_t> targets;
+    if (const char *value = std::getenv("PS2X_WATCH_CALLS"))
+    {
+        std::stringstream list(value);
+        std::string item;
+        while (std::getline(list, item, ','))
+        {
+            if (!item.empty())
+                targets.push_back(static_cast<uint32_t>(std::strtoul(item.c_str(), nullptr, 0)));
+        }
+    }
+    return targets;
+}();
+
 bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
                                      R5900Context *ctx,
                                      uint32_t targetPc,
@@ -1352,6 +1746,16 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
 {
     ctx->pc = targetPc;
     const bool isCall = (kind == GuestBranchKind::DirectCall || kind == GuestBranchKind::IndirectCall);
+
+    if (!g_watchedCalls.empty() &&
+        std::find(g_watchedCalls.begin(), g_watchedCalls.end(), targetPc) != g_watchedCalls.end())
+    {
+        std::cerr << std::hex << "[call] 0x" << targetPc << " from 0x" << sourcePc
+                  << " a0=0x" << getRegU32(ctx, 4) << " a1=0x" << getRegU32(ctx, 5)
+                  << " a2=0x" << getRegU32(ctx, 6) << " a3=0x" << getRegU32(ctx, 7)
+                  << " ra=0x" << getRegU32(ctx, 31) << std::dec
+                  << " vsync=" << (m_eeScheduler ? m_eeScheduler->currentVSyncTick() : 0u) << std::endl;
+    }
 
     // Every inter-function transfer is also a deterministic EE safe point.
     // Backward edges inside generated functions use eeCheckpointDue(), while
@@ -1369,6 +1773,10 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
         }
 
         ctx->pc = targetPc;
+        if (m_eeScheduler)
+        {
+            m_eeScheduler->noteUnwind();
+        }
         return false;
     }
 
@@ -1396,6 +1804,7 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
 
     RecompiledFunction targetFn = lookupFunction(targetPc);
     const uint32_t entryPc = ctx->pc;
+    const uint64_t unwindsBefore = m_eeScheduler ? m_eeScheduler->unwindSerial() : 0u;
     targetFn(rdram, ctx, this);
 
     if (isStopRequested() || ctx->pc == 0u)
@@ -1403,7 +1812,11 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
         return false;
     }
 
-    if (ctx->pc == entryPc)
+    // A callee that leaves pc untouched is a stub that returned. But a nested call
+    // to the same function that suspended at its own entry also leaves pc == entryPc;
+    // treating that as a return resumes the caller on the callee's registers and stack.
+    const bool unwound = m_eeScheduler && m_eeScheduler->unwindSerial() != unwindsBefore;
+    if (ctx->pc == entryPc && !unwound)
     {
         ctx->pc = fallthroughPc;
     }
@@ -1423,7 +1836,50 @@ void PS2Runtime::SignalException(R5900Context *ctx, PS2Exception exception)
                        exception == EXCEPTION_TLB_REFILL);
 }
 
-void PS2Runtime::executeVU0Microprogram(uint8_t *rdram, R5900Context *ctx, uint32_t address)
+extern bool g_vu0ForceInterpreter; // vu/ps2_vu1_core.cpp
+
+// COP2 macro-mode FMAC (VADD/VSUB/VMUL/VMADD/VMSUB/VOPMSUB and their ACC
+// forms) updates MAC and status like the microprogram FMAC, but at once: the
+// EE reads them with CFC2 right after (Kri's modModel::TestBox). `dest` uses
+// the VU field order (x = 8 ... w = 1), which is also the MAC lane order.
+// Called from recompiled code; declared there at block scope.
+// PS2X_VU0_MACRO_FLAGS=0 leaves the flags untouched (old behaviour, for A/B).
+static const bool g_vu0MacroFlags = []
+{
+    const char *value = std::getenv("PS2X_VU0_MACRO_FLAGS");
+    return !(value && value[0] == '0');
+}();
+
+void ps2xVu0MacroFlags(R5900Context *ctx, __m128 result, uint32_t dest)
+{
+    if (!g_vu0MacroFlags)
+        return;
+    // movmskps puts x in bit 0; MAC lanes run x = bit 3 ... w = bit 0.
+    static constexpr uint8_t kReverse[16] = {0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15};
+    const __m128i bits = _mm_castps_si128(result);
+    const __m128i magnitude = _mm_and_si128(bits, _mm_set1_epi32(0x7FFFFFFF));
+    const uint32_t zero = kReverse[_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(magnitude, _mm_setzero_si128())))];
+    const uint32_t sign = kReverse[_mm_movemask_ps(result)];
+    // O: overflow clamps to +-max
+    const uint32_t over = kReverse[_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpgt_epi32(magnitude, _mm_set1_epi32(0x7F7FFFFE))))];
+    const uint32_t mac = ((zero | (sign << 4) | (over << 12)) & (dest * 0x1111u));
+    uint32_t current = 0u;
+    if ((mac & 0x000Fu) != 0u)
+        current |= 0x1u;
+    if ((mac & 0x00F0u) != 0u)
+        current |= 0x2u;
+    if ((mac & 0x0F00u) != 0u)
+        current |= 0x4u;
+    if ((mac & 0xF000u) != 0u)
+        current |= 0x8u;
+    ctx->vu0_mac_flags = mac;
+    // Z S U O are replaced, D/I kept, and the sticky bits accumulate.
+    ctx->vu0_status = static_cast<uint16_t>((ctx->vu0_status & 0xFF0u) | current | (current << 6));
+}
+
+bool ps2xVu0RayStrip(VU1State &s, const uint8_t *code, uint8_t *data, uint64_t generation); // vu/ps2_vu1_hle.cpp
+
+void PS2Runtime::executeVU0Microprogram(uint8_t *rdram, R5900Context *ctx, uint32_t address, uint32_t maxCycles)
 {
     (void)rdram;
 
@@ -1437,13 +1893,143 @@ void PS2Runtime::executeVU0Microprogram(uint8_t *rdram, R5900Context *ctx, uint3
         return;
     }
 
+    // PS2X_VU0_VERIFY=1: every native VU0 program also runs
+    // interpreted from the same start; mismatches are reported and the
+    // interpreter's result is kept.
+    static const bool verify = []
+    {
+        const char *value = std::getenv("PS2X_VU0_VERIFY");
+        return value && value[0] == '1';
+    }();
+    static R5900Context ctxBefore;
+    static R5900Context ctxNative;
+    static uint8_t dataBefore[PS2_VU0_DATA_SIZE];
+    static uint8_t dataNative[PS2_VU0_DATA_SIZE];
+    if (verify)
+    {
+        ctxBefore = *ctx;
+        std::memcpy(dataBefore, vu0Data, PS2_VU0_DATA_SIZE);
+    }
+    // PS2X_VU0_PROG_STATS=1: runs, cycles and time per start address; the code
+    // memory goes to vu0_code_<start>.bin once.
+    static const bool progStats = std::getenv("PS2X_VU0_PROG_STATS") != nullptr;
+    const auto progStart = progStats ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     m_vu0.reset();
     copyVu0ContextToState(ctx, m_vu0.state());
-    m_vu0.execute(vu0Code, PS2_VU0_CODE_SIZE,
+    const bool rayStrip = startPC == 0u && ps2xVu0RayStrip(m_vu0.state(), vu0Code, vu0Data, m_memory.getVU0CodeGeneration());
+    if (!rayStrip)
+        m_vu0.execute(vu0Code, PS2_VU0_CODE_SIZE,
                   vu0Data, PS2_VU0_DATA_SIZE,
                   m_gs, &m_memory,
-                  startPC, 0u, ctx->vu0_itop, 4096);
+                  startPC, 0u, ctx->vu0_itop, maxCycles);
     copyVu0StateToContext(m_vu0.state(), ctx);
+    if (progStats)
+    {
+        struct Prog
+        {
+            uint64_t runs = 0, cycles = 0, ns = 0;
+        };
+        static std::map<uint32_t, Prog> progs;
+        static uint64_t total = 0u;
+        Prog &prog = progs[startPC];
+        if (prog.runs++ == 0u)
+        {
+            char name[40];
+            std::snprintf(name, sizeof(name), "vu0_code_%03x.bin", startPC);
+            std::ofstream(name, std::ios::binary).write(reinterpret_cast<const char *>(vu0Code), PS2_VU0_CODE_SIZE);
+        }
+        prog.cycles += m_vu0.state().cycles;
+        prog.ns += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - progStart).count());
+        if ((++total % 50000u) == 0u)
+        {
+            for (const auto &[start, p] : progs)
+                std::fprintf(stderr, "[vu0:prog] start %03x runs %llu cycles/run %.0f ns/run %.0f total %.0f ms\n", start,
+                             static_cast<unsigned long long>(p.runs), static_cast<double>(p.cycles) / static_cast<double>(p.runs),
+                             static_cast<double>(p.ns) / static_cast<double>(p.runs), static_cast<double>(p.ns) / 1.0e6);
+        }
+    }
+    if (verify)
+    {
+        ctxNative = *ctx;
+        std::memcpy(dataNative, vu0Data, PS2_VU0_DATA_SIZE);
+        *ctx = ctxBefore;
+        std::memcpy(vu0Data, dataBefore, PS2_VU0_DATA_SIZE);
+        g_vu0ForceInterpreter = true;
+        m_vu0.reset();
+        copyVu0ContextToState(ctx, m_vu0.state());
+        m_vu0.execute(vu0Code, PS2_VU0_CODE_SIZE, vu0Data, PS2_VU0_DATA_SIZE, m_gs, &m_memory,
+                      startPC, 0u, ctx->vu0_itop, maxCycles);
+        copyVu0StateToContext(m_vu0.state(), ctx);
+        g_vu0ForceInterpreter = false;
+        static uint64_t runs = 0u;
+        static uint64_t bad = 0u;
+        ++runs;
+        if (rayStrip)
+        {
+            // It leaves MAC and status alone (see ps2_vu1_hle.cpp).
+            ctxNative.vu0_mac_flags = ctx->vu0_mac_flags;
+            ctxNative.vu0_status = ctx->vu0_status;
+        }
+        const bool ctxSame = std::memcmp(&ctxNative, ctx, sizeof(R5900Context)) == 0;
+        const bool dataSame = std::memcmp(dataNative, vu0Data, PS2_VU0_DATA_SIZE) == 0;
+        if ((!ctxSame || !dataSame) && ++bad <= 20u)
+        {
+            if (bad == 1u)
+            {
+                std::ofstream("vu0_mismatch_code.bin", std::ios::binary)
+                    .write(reinterpret_cast<const char *>(vu0Code), PS2_VU0_CODE_SIZE);
+                std::ofstream("vu0_mismatch_data.bin", std::ios::binary)
+                    .write(reinterpret_cast<const char *>(dataBefore), PS2_VU0_DATA_SIZE);
+            }
+            size_t at = 0u;
+            const auto *a = reinterpret_cast<const uint8_t *>(&ctxNative);
+            const auto *b = reinterpret_cast<const uint8_t *>(ctx);
+            while (!ctxSame && at < sizeof(R5900Context) && a[at] == b[at])
+                ++at;
+            std::fprintf(stderr, "[vu0:verify] MISMATCH run %llu start 0x%03x ctx %s (byte %zu) data %s status %04x/%04x mac %05x/%05x\n",
+                         static_cast<unsigned long long>(runs), startPC, ctxSame ? "same" : "differs", at, dataSame ? "same" : "differs",
+                         ctxNative.vu0_status, ctx->vu0_status, ctxNative.vu0_mac_flags, ctx->vu0_mac_flags);
+            std::fprintf(stderr, "    vi native");
+            for (int reg = 1; reg < 16; ++reg)
+                std::fprintf(stderr, " %d", static_cast<int16_t>(ctxNative.vi[reg]));
+            std::fprintf(stderr, "\n    vi interp");
+            for (int reg = 1; reg < 16; ++reg)
+                std::fprintf(stderr, " %d", static_cast<int16_t>(ctx->vi[reg]));
+            std::fprintf(stderr, "\n");
+            for (int reg = 1; reg < 32; ++reg)
+            {
+                if (std::memcmp(&ctxNative.vu0_vf[reg], &ctx->vu0_vf[reg], 16) == 0)
+                    continue;
+                alignas(16) float n[4], r[4];
+                std::memcpy(n, &ctxNative.vu0_vf[reg], 16);
+                std::memcpy(r, &ctx->vu0_vf[reg], 16);
+                std::fprintf(stderr, "    vf%d native %.9g %.9g %.9g %.9g interp %.9g %.9g %.9g %.9g\n", reg,
+                             n[0], n[1], n[2], n[3], r[0], r[1], r[2], r[3]);
+            }
+        }
+        if ((runs % 5000u) == 0u)
+            std::fprintf(stderr, "[vu0:verify] %llu runs, %llu mismatches\n", static_cast<unsigned long long>(runs),
+                         static_cast<unsigned long long>(bad));
+    }
+
+    static const bool traceEnabled = []
+    {
+        const char *value = std::getenv("PS2X_VU0_TRACE");
+        return value && *value && *value != '0';
+    }();
+    static uint32_t traceCount = 0u;
+    if (traceEnabled && traceCount < 4000u)
+    {
+        ++traceCount;
+        const VU1State &s = m_vu0.state();
+        std::fprintf(stderr,
+                     "[vu0] start=0x%03x end=0x%03x cycles=%llu callerPc=0x%x "
+                     "vf18=(%g %g %g %g) vf21=(%g %g %g %g) vi1=%d vi2=%d\n",
+                     startPC, s.pc, static_cast<unsigned long long>(s.cycles), ctx->pc,
+                     s.vf[18][0], s.vf[18][1], s.vf[18][2], s.vf[18][3],
+                     s.vf[21][0], s.vf[21][1], s.vf[21][2], s.vf[21][3],
+                     s.vi[1], s.vi[2]);
+    }
 }
 
 void PS2Runtime::vu0StartMicroProgram(uint8_t *rdram, R5900Context *ctx, uint32_t address)
@@ -1628,12 +2214,11 @@ uint32_t PS2Runtime::clampGuestHeapBase(uint32_t guestBase) const
 
 uint32_t PS2Runtime::clampGuestHeapLimit(uint32_t guestLimit) const
 {
-    const uint32_t hardLimit = std::min(kGuestHeapHardLimit, PS2_RAM_SIZE);
-    if (guestLimit == 0u || guestLimit > hardLimit)
+    if (guestLimit == 0u)
     {
-        return hardLimit;
+        return std::min(kGuestHeapHardLimit, PS2_RAM_SIZE);
     }
-    return guestLimit;
+    return std::min(guestLimit, PS2_RAM_SIZE);
 }
 
 void PS2Runtime::resetGuestHeapLocked(uint32_t guestBase, uint32_t guestLimit)
@@ -1975,6 +2560,38 @@ uint32_t PS2Runtime::guestHeapLimit() const
     return m_guestHeapConfigured ? m_guestHeapLimit : m_guestHeapSuggestedBase;
 }
 
+void PS2Runtime::resetAsyncCallbackStacks()
+{
+    std::lock_guard<std::mutex> lock(m_asyncCallbackStackMutex);
+    m_asyncCallbackStackFloor = kAsyncCallbackStackFloor;
+    m_asyncCallbackStackTop = kAsyncCallbackStackTop;
+    m_asyncCallbackStackFree.clear();
+    m_asyncCallbackStackSizes.clear();
+}
+
+void PS2Runtime::releaseAsyncCallbackStack(uint32_t stackTop)
+{
+    if (stackTop == 0u)
+    {
+        return;
+    }
+
+    std::lock_guard<std::mutex> lock(m_asyncCallbackStackMutex);
+    const auto size = m_asyncCallbackStackSizes.find(stackTop);
+    if (size == m_asyncCallbackStackSizes.end())
+    {
+        return;
+    }
+    for (const auto &block : m_asyncCallbackStackFree)
+    {
+        if (block.first == stackTop)
+        {
+            return;
+        }
+    }
+    m_asyncCallbackStackFree.emplace_back(stackTop, size->second);
+}
+
 uint32_t PS2Runtime::reserveAsyncCallbackStack(uint32_t size, uint32_t alignment)
 {
     if (size == 0u)
@@ -1990,6 +2607,17 @@ uint32_t PS2Runtime::reserveAsyncCallbackStack(uint32_t size, uint32_t alignment
     }
 
     std::lock_guard<std::mutex> lock(m_asyncCallbackStackMutex);
+    for (auto block = m_asyncCallbackStackFree.rbegin(); block != m_asyncCallbackStackFree.rend(); ++block)
+    {
+        if (block->second != allocSize)
+        {
+            continue;
+        }
+        const uint32_t recycled = block->first;
+        m_asyncCallbackStackFree.erase(std::next(block).base());
+        return recycled;
+    }
+
     uint32_t top = m_asyncCallbackStackTop;
     if (top > PS2_RAM_SIZE)
     {
@@ -2010,7 +2638,9 @@ uint32_t PS2Runtime::reserveAsyncCallbackStack(uint32_t size, uint32_t alignment
     }
 
     m_asyncCallbackStackTop = base;
-    return top - 0x10u;
+    const uint32_t stackTop = top - 0x10u;
+    m_asyncCallbackStackSizes.emplace(stackTop, allocSize);
+    return stackTop;
 }
 
 uint8_t PS2Runtime::Load8(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
@@ -2360,13 +2990,56 @@ void PS2Runtime::run()
     // A blank image to use as a framebuffer
     Image blank = GenImageColor(FB_WIDTH, FB_HEIGHT, BLANK);
     Texture2D frameTex = LoadTextureFromImage(blank);
+    // Overlay mode (F2 options menu): the GPU presenter's frames are drawn here
+    // with the UI on top.
+    Texture2D overlayTex{};
+    std::vector<uint8_t> overlayPixels;
+    uint32_t overlayWidth = 0;
+    uint32_t overlayHeight = 0;
+    // Testing: PS2X_TEST_OVERLAY=<s> opens the options menu after s seconds and
+    // saves ps2x_overlay.png (this window only) 3 s later, then closes it;
+    // PS2X_TEST_SETTINGS=<s>:<scale>:<aspect>:<fps> changes the settings at s.
+    const auto testStart = std::chrono::steady_clock::now();
+    const double testOverlayAt = std::getenv("PS2X_TEST_OVERLAY") ? std::atof(std::getenv("PS2X_TEST_OVERLAY")) : -1.0;
+    bool testOverlayOpened = false;
+    bool testOverlayShot = false;
+    double testSettingsAt = -1.0;
+    ps2x::settings::Values testSettings{};
+    if (const char *test = std::getenv("PS2X_TEST_SETTINGS"))
+    {
+        // The aspect may itself contain ':' (16:9), so fps is the last field.
+        char rest[64] = {};
+        const char *fps = nullptr;
+        if (std::sscanf(test, "%lf:%d:%63s", &testSettingsAt, &testSettings.gsScale, rest) == 3 &&
+            (fps = std::strrchr(rest, ':')) != nullptr)
+        {
+            testSettings.fps = std::atof(fps + 1);
+            rest[fps - rest] = '\0';
+            testSettings.aspect = ps2x::settings::parseAspect(rest);
+        }
+        else
+            testSettingsAt = -1.0;
+    }
     UnloadImage(blank);
 
     std::atomic<bool> gameThreadFinished{false};
 
+    ps2xProfilerStart(
+        [](void *self) -> uint64_t
+        {
+            const GSRegisters &regs = static_cast<PS2Runtime *>(self)->memory().gs();
+            return regs.dispfb1 ^ (regs.dispfb2 << 1);
+        },
+        this);
     std::thread gameThread([&]()
                            {
         ThreadNaming::SetCurrentThreadName("GameThread");
+        ps2xperf::registerThread(ps2xperf::kGame);
+        // EE FPU and COP2 macro maths round toward zero and flush denormals,
+        // like the VU microprograms (0xE040 there too). PS2X_EE_CHOP=0 keeps
+        // the host default (round to nearest).
+        if (const char *chop = std::getenv("PS2X_EE_CHOP"); !(chop && chop[0] == '0'))
+            _mm_setcsr(_mm_getcsr() | 0xE040u);
         try
         {
             m_eeScheduler->reset(m_memory.getRDRAM(), m_cpuContext);
@@ -2385,6 +3058,20 @@ void PS2Runtime::run()
         }
         gameThreadFinished.store(true, std::memory_order_release); });
 
+    // PS2X_TEST_SCREENSHOT=<s>: presses F12 after s seconds.
+    double testScreenshotAt = std::getenv("PS2X_TEST_SCREENSHOT") ? std::atof(std::getenv("PS2X_TEST_SCREENSHOT")) : -1.0;
+    bool cursorHidden = false;
+    // Select + R3 on any controller opens and closes the options menu.
+    auto menuButtons = []
+    {
+        for (int pad = 0; pad < 4; ++pad)
+        {
+            if (IsGamepadAvailable(pad) && IsGamepadButtonDown(pad, GAMEPAD_BUTTON_MIDDLE_LEFT) &&
+                IsGamepadButtonPressed(pad, GAMEPAD_BUTTON_RIGHT_THUMB))
+                return true;
+        }
+        return false;
+    };
     uint64_t tick = 0;
     while (!isStopRequested() && !gameThreadFinished.load(std::memory_order_acquire))
     {
@@ -2418,11 +3105,119 @@ void PS2Runtime::run()
                                                << " vif=" << curVif
                                                << std::endl);
 
+                // FinishBankLoad spins here while a sound bank RPC is outstanding.
+                if (dbgPc >= 0x35A4C0u && dbgPc < 0x35A538u)
+                {
+                    static uint32_t bankWaitDumps = 0u;
+                    if (bankWaitDumps < 2u)
+                    {
+                        ++bankWaitDumps;
+                        const ps2x::iop::DebugSnapshot iop = iopDebugSnapshot();
+                        RUNTIME_LOG("[iop:bank-wait] cycles=" << iop.emulatorCycles
+                                                             << " threads=" << iop.emulatorThreads
+                                                             << " rpcServers=" << iop.emulatorRpcServers
+                                                             << std::endl);
+                        for (const std::string &line : iop.diagnostics)
+                        {
+                            if (line.rfind("[IOP ", 0) == 0)
+                            {
+                                RUNTIME_LOG(line << std::endl);
+                            }
+                        }
+                    }
+                }
             }
         });
+        if (IsKeyPressed(KEY_F9))
+        {
+            ps2xRequestGsTraceDump();
+            gs().latchHostPresentationFrame();
+            writeEeStallDiagnostics(*this, "f9");
+        }
+        if (eeStallDumpEnabled())
+        {
+            static uint64_t s_lastDrawCount = 0u;
+            static uint64_t s_lastDrawTick = 0u;
+            static bool s_stallReported = false;
+            const uint64_t draws = ps2xGsDrawCount();
+            const uint64_t tick = eeScheduler().currentVSyncTick();
+            if (draws != s_lastDrawCount)
+            {
+                s_lastDrawCount = draws;
+                s_lastDrawTick = tick;
+                s_stallReported = false;
+            }
+            else if (!s_stallReported && tick > s_lastDrawTick + 600u)
+            {
+                s_stallReported = true;
+                writeEeStallDiagnostics(*this, "no-gs-draws-10s");
+            }
+        }
         uint32_t presentWidth = FB_WIDTH;
         uint32_t presentHeight = DEFAULT_DISPLAY_HEIGHT;
         UploadFrame(frameTex, this, presentWidth, presentHeight);
+        const double testNow = std::chrono::duration<double>(std::chrono::steady_clock::now() - testStart).count();
+        if (testOverlayAt >= 0.0 && !testOverlayOpened && testNow >= testOverlayAt)
+        {
+            testOverlayOpened = true;
+            GsGpuSetOverlay(true);
+        }
+        if (testSettingsAt >= 0.0 && testNow >= testSettingsAt)
+        {
+            testSettingsAt = -1.0;
+            ps2x::settings::set(testSettings);
+        }
+        if (testScreenshotAt >= 0.0 && testNow >= testScreenshotAt)
+        {
+            testScreenshotAt = -1.0;
+            ps2xRequestScreenshot();
+        }
+        const bool overlay = GsGpuOverlayActive();
+#if !defined(PLATFORM_VITA)
+        // Alt+Enter and F11, the options menu and the start value all go
+        // through the setting; the window follows it here.
+        {
+            ps2x::settings::Values values = ps2x::settings::get();
+            const bool alt = IsKeyDown(KEY_LEFT_ALT) || IsKeyDown(KEY_RIGHT_ALT);
+            if (IsKeyPressed(KEY_F11) || (alt && IsKeyPressed(KEY_ENTER)))
+            {
+                values.fullscreen = !values.fullscreen;
+                ps2x::settings::set(values);
+            }
+            if (values.fullscreen != IsWindowState(FLAG_BORDERLESS_WINDOWED_MODE))
+                ToggleBorderlessWindowed();
+        }
+        if (!overlay && IsKeyPressed(KEY_F12))
+            ps2xRequestScreenshot();
+        if (const bool hide = ps2x::input::mouseCaptured() && !overlay && IsWindowFocused(); hide != cursorHidden)
+        {
+            cursorHidden = hide;
+            if (hide)
+                HideCursor();
+            else
+                ShowCursor();
+        }
+#endif
+        if (GsGpuTakePresented() && !overlay)
+        {
+            PollInputEvents();
+            if (IsKeyPressed(KEY_F2) || menuButtons())
+                GsGpuSetOverlay(true);
+            if (IsKeyPressed(KEY_F3))
+            {
+                ps2x::settings::Values values = ps2x::settings::get();
+                values.showPerf = (values.showPerf + 1) % 3;
+                ps2x::settings::set(values);
+            }
+            if (WindowShouldClose())
+            {
+                RUNTIME_LOG("[run] window close requested, breaking out of loop");
+                requestStop();
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            continue;
+        }
 
         BeginDrawing();
         ClearBackground(BLACK);
@@ -2439,12 +3234,61 @@ void PS2Runtime::run()
             (screenHeight - dstHeight) * 0.5f,
             dstWidth,
             dstHeight};
-        DrawTexturePro(frameTex, srcRect, dstRect, Vector2{0.0f, 0.0f}, 0.0f, WHITE);
+        if (overlay && GsGpuTakeSnapshot(overlayPixels, overlayWidth, overlayHeight))
+        {
+            for (size_t i = 3; i < overlayPixels.size(); i += 4)
+                overlayPixels[i] = 255u;
+            if (overlayTex.id != 0 && (overlayTex.width != static_cast<int>(overlayWidth) ||
+                                       overlayTex.height != static_cast<int>(overlayHeight)))
+            {
+                UnloadTexture(overlayTex);
+                overlayTex = {};
+            }
+            if (overlayTex.id == 0)
+            {
+                Image image{};
+                image.data = overlayPixels.data();
+                image.width = static_cast<int>(overlayWidth);
+                image.height = static_cast<int>(overlayHeight);
+                image.mipmaps = 1;
+                image.format = PIXELFORMAT_UNCOMPRESSED_R8G8B8A8;
+                overlayTex = LoadTextureFromImage(image);
+                SetTextureFilter(overlayTex, TEXTURE_FILTER_BILINEAR);
+            }
+            else
+            {
+                UpdateTexture(overlayTex, overlayPixels.data());
+            }
+        }
+        if (overlay && overlayTex.id != 0)
+        {
+#if defined(_WIN32)
+            const float aspect = static_cast<float>(ps2xDisplayAspect());
+#else
+            const float aspect = 4.0f / 3.0f;
+#endif
+            const float fitH = std::min(screenHeight, screenWidth / aspect);
+            const Rectangle overlaySrc{0.0f, 0.0f, static_cast<float>(overlayTex.width), static_cast<float>(overlayTex.height)};
+            const Rectangle overlayDst{(screenWidth - fitH * aspect) * 0.5f, (screenHeight - fitH) * 0.5f, fitH * aspect, fitH};
+            DrawTexturePro(overlayTex, overlaySrc, overlayDst, Vector2{0.0f, 0.0f}, 0.0f, WHITE);
+        }
+        else
+        {
+            DrawTexturePro(frameTex, srcRect, dstRect, Vector2{0.0f, 0.0f}, 0.0f, WHITE);
+        }
         if (m_debugUiInitialized && m_debugUiDrawCallback)
         {
             m_debugUiDrawCallback(*this, m_debugUiUserData);
         }
+        if (overlay && testOverlayOpened && !testOverlayShot && testNow >= testOverlayAt + 3.0)
+        {
+            testOverlayShot = true;
+            TakeScreenshot("ps2x_overlay.png");
+            GsGpuSetOverlay(false);
+        }
         EndDrawing();
+        if (overlay && (IsKeyPressed(KEY_F2) || menuButtons()))
+            GsGpuSetOverlay(false);
 
         if (WindowShouldClose())
         {
@@ -2459,6 +3303,7 @@ void PS2Runtime::run()
     {
         gameThread.join();
     }
+    ps2xProfilerStop();
 
     if (m_debugUiInitialized && m_debugUiShutdownCallback)
     {
@@ -2466,6 +3311,8 @@ void PS2Runtime::run()
         m_debugUiInitialized = false;
     }
     UnloadTexture(frameTex);
+    if (overlayTex.id != 0)
+        UnloadTexture(overlayTex);
     CloseWindow();
 
     RUNTIME_LOG("[run] exiting loop");

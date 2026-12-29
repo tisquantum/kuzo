@@ -32,7 +32,7 @@ FetchContent_Declare(
 FetchContent_Declare(
     imgui_file_dialog
     GIT_REPOSITORY https://github.com/aiekick/ImGuiFileDialog.git
-    GIT_TAG        master
+    GIT_TAG        v0.6.8 # master renamed its functions
     GIT_SHALLOW    TRUE
 )
 

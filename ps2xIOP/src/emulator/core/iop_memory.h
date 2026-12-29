@@ -1,5 +1,7 @@
 #pragma once
 
+#include "iop_spu2.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -31,6 +33,7 @@ namespace ps2x::iop::detail
             uint32_t size = 0;
         };
 
+        // A sound transfer that completes with an interrupt after a delay.
         struct DmaStart
         {
             int irq = 0;
@@ -58,6 +61,11 @@ namespace ps2x::iop::detail
         [[nodiscard]] uint32_t allocate(uint32_t size, uint32_t alignment = 16u, std::optional<uint32_t> fixed = std::nullopt);
         [[nodiscard]] bool freeAllocation(uint32_t address);
         [[nodiscard]] uint32_t maxFreeMemory() const;
+        [[nodiscard]] uint32_t totalFreeMemory() const;
+        // Modules load below the heap. What they leave there is used for
+        // allocations once the heap is full.
+        void setModuleEnd(uint32_t address) noexcept { m_moduleEnd = address < HeapBase ? address : HeapBase; }
+        [[nodiscard]] uint32_t moduleLimit() const;
         [[nodiscard]] std::optional<Allocation> allocationContaining(uint32_t address) const;
 
         [[nodiscard]] uint32_t interruptStatus() const noexcept { return m_interruptStatus; }
@@ -68,6 +76,9 @@ namespace ps2x::iop::detail
         void setInterruptControl(uint32_t value) noexcept { m_interruptControl = value & 1u; }
 
         [[nodiscard]] std::optional<DmaStart> takeDmaStart() noexcept;
+        [[nodiscard]] static constexpr int soundDmaIrq(uint32_t core) noexcept { return core == 0u ? 0x24 : 0x28; }
+        [[nodiscard]] IopSpu2 &spu2() noexcept { return m_spu2; }
+        [[nodiscard]] const IopSpu2 &spu2() const noexcept { return m_spu2; }
         [[nodiscard]] std::span<const uint8_t> ram() const noexcept { return m_ram; }
 
         [[nodiscard]] static uint32_t physicalAddress(uint32_t address) noexcept;
@@ -75,17 +86,21 @@ namespace ps2x::iop::detail
     private:
         [[nodiscard]] uint32_t readHardware32(uint32_t address) const;
         void writeHardware32(uint32_t address, uint32_t value);
+        void startSoundDma(uint32_t core, uint32_t control);
         void markOwned(uint32_t address, size_t size);
+        template <typename Visit>
+        void forEachGap(Visit &&visit) const;
 
         std::vector<uint8_t> m_ram;
         std::vector<uint8_t> m_owned;
         std::vector<uint8_t> m_scratch;
         std::unordered_map<uint32_t, uint32_t> m_hardware;
         std::vector<Allocation> m_allocations;
-        uint32_t m_heapCursor = HeapBase;
+        uint32_t m_moduleEnd = HeapBase;
         uint32_t m_interruptStatus = 0;
         uint32_t m_interruptMask = 0;
         uint32_t m_interruptControl = 1;
         std::optional<DmaStart> m_dmaStart;
+        IopSpu2 m_spu2; // reads and writes m_ram
     };
 }

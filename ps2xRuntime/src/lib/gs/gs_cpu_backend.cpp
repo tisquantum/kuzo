@@ -9,11 +9,16 @@
 #include <atomic>
 #include <algorithm>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <stdexcept>
+#include <thread>
+#include <immintrin.h>
 
 using namespace GSInternal;
 
@@ -47,6 +52,143 @@ namespace
     u32 pack32(u8 r, u8 g, u8 b, u8 a)
     {
         return static_cast<u32>(r) | (g << 8) | (b << 16) | (a << 24);
+    }
+
+    bool linearPageExtent(uint32_t psm, uint32_t &pageW, uint32_t &pageH)
+    {
+        switch (psm)
+        {
+        case GS_PSM_CT32:
+        case GS_PSM_CT24:
+        case GS_PSM_Z32:
+        case GS_PSM_Z24:
+            pageW = 64u;
+            pageH = 32u;
+            return true;
+        case GS_PSM_CT16:
+        case GS_PSM_CT16S:
+        case GS_PSM_Z16:
+        case GS_PSM_Z16S:
+            pageW = 64u;
+            pageH = 64u;
+            return true;
+        default:
+            return false;
+        }
+    }
+
+    bool swizzlePageExtent(uint32_t psm, uint32_t &pageW, uint32_t &pageH)
+    {
+        if (linearPageExtent(psm, pageW, pageH))
+            return true;
+        switch (psm)
+        {
+        case GS_PSM_T8H:
+        case GS_PSM_T4HL:
+        case GS_PSM_T4HH:
+            pageW = 64u;
+            pageH = 32u;
+            return true;
+        case GS_PSM_T8:
+            pageW = 128u;
+            pageH = 64u;
+            return true;
+        case GS_PSM_T4:
+            pageW = 128u;
+            pageH = 128u;
+            return true;
+        default:
+            return false;
+        }
+    }
+
+    // A GS page is 32 blocks. A base pointer that is not page aligned makes
+    // one logical page straddle two physical 8 KiB pages.
+    bool physicalPages(uint32_t psm, uint32_t bp, uint32_t bw, uint32_t x, uint32_t y,
+                       uint16_t &physA, uint16_t &physB)
+    {
+        uint32_t pageW = 0u;
+        uint32_t pageH = 0u;
+        if (!swizzlePageExtent(psm, pageW, pageH))
+            return false;
+        const uint32_t pagesPerRow = std::max<uint32_t>(1u, (std::max<uint32_t>(bw, 1u) * 64u + pageW - 1u) / pageW);
+        const uint32_t block = bp + ((y / pageH) * pagesPerRow + x / pageW) * 32u;
+        constexpr uint32_t kPageCount = 512u;
+        physA = static_cast<uint16_t>((block >> 5) & (kPageCount - 1u));
+        physB = (block & 31u) != 0u ? static_cast<uint16_t>(((block >> 5) + 1u) & (kPageCount - 1u))
+                                    : GSMem::LinearTextureCache::kNoPage;
+        return true;
+    }
+
+    // Physical pages physicalPages() can report for pixels in rows [y0, y1],
+    // columns [0, x1]. Returns false when the format has no page layout.
+    bool targetPageRange(uint32_t psm, uint32_t bp, uint32_t bw, int y0, int y1, int x1,
+                         uint32_t &first, uint32_t &count)
+    {
+        uint32_t pageW = 0u;
+        uint32_t pageH = 0u;
+        if (!swizzlePageExtent(psm, pageW, pageH))
+            return false;
+        const uint32_t pagesPerRow = std::max<uint32_t>(1u, (std::max<uint32_t>(bw, 1u) * 64u + pageW - 1u) / pageW);
+        const uint32_t row0 = static_cast<uint32_t>(std::max(y0, 0)) / pageH;
+        const uint32_t row1 = static_cast<uint32_t>(std::max(y1, 0)) / pageH;
+        const uint32_t col1 = static_cast<uint32_t>(std::max(x1, 0)) / pageW;
+        const uint32_t firstBlock = bp + row0 * pagesPerRow * 32u;
+        const uint32_t lastBlock = bp + (row1 * pagesPerRow + col1) * 32u;
+        first = (firstBlock >> 5) & 511u;
+        count = (lastBlock >> 5) - (firstBlock >> 5) + 1u + ((bp & 31u) != 0u ? 1u : 0u);
+        return true;
+    }
+
+    uint64_t linearPageKey(uint32_t psm, uint32_t bp, uint32_t bw, uint32_t x, uint32_t y, uint32_t pageW, uint32_t pageH)
+    {
+        const uint32_t pageX = pageW == 0u ? 0u : x / pageW;
+        const uint32_t pageY = pageH == 0u ? 0u : y / pageH;
+        return static_cast<uint64_t>(psm) |
+               (static_cast<uint64_t>(bp) << 8) |
+               (static_cast<uint64_t>(bw & 0x3Fu) << 24) |
+               (static_cast<uint64_t>(pageX & 0xFFFFu) << 32) |
+               (static_cast<uint64_t>(pageY & 0xFFFFu) << 48);
+    }
+
+    bool simpleSpriteWrite(const GSDrawState &state)
+    {
+        if (state.prim.fge || state.prim.abe || state.pabe)
+            return false;
+        const auto &ctx = state.context;
+        if (ctx.frame.fbmsk != 0u)
+            return false;
+        if ((ctx.test & 0x1u) != 0u && ((ctx.test >> 1) & 0x7u) != 1u)
+            return false;
+        if (((ctx.test >> 14) & 0x1u) != 0u)
+            return false;
+        if (((ctx.test >> 17) & 0x3u) != 1u)
+            return false;
+        if (ctx.frame.psm != GS_PSM_CT32 && ctx.frame.psm != GS_PSM_CT24)
+            return false;
+        if (!ctx.zbuf.zmask && ctx.zbuf.psm != GS_PSM_Z32 && ctx.zbuf.psm != GS_PSM_Z24)
+            return false;
+        return true;
+    }
+
+    bool directTriangleWrite(const GSDrawState &state)
+    {
+        if (state.prim.fge || state.prim.abe || state.pabe)
+            return false;
+        const auto &ctx = state.context;
+        if (ctx.frame.fbmsk != 0u)
+            return false;
+        if ((ctx.test & 0x1u) != 0u && ((ctx.test >> 1) & 0x7u) != 1u)
+            return false;
+        if (((ctx.test >> 14) & 0x1u) != 0u)
+            return false;
+        if (ctx.frame.psm != GS_PSM_CT32 && ctx.frame.psm != GS_PSM_CT24)
+            return false;
+        const uint32_t ztest = (ctx.test >> 17) & 0x3u;
+        const bool usesZ = ztest >= 2u || !ctx.zbuf.zmask;
+        if (usesZ && ctx.zbuf.psm != GS_PSM_Z32 && ctx.zbuf.psm != GS_PSM_Z24)
+            return false;
+        return true;
     }
 
     uint32_t applyTexa(const GSTexaReg &texa, uint8_t psm, uint32_t texel)
@@ -292,11 +434,261 @@ namespace
         return psm == GS_PSM_T8 || psm == GS_PSM_T8H;
     }
 
+    // Index of the texture caches owned by the current raster thread. The
+    // backend's caller is lane 0; pool workers are 1..N.
+    thread_local size_t t_rasterLane = 0u;
+
+    // Splits large primitives into row bands. Rows never share VRAM bytes, so
+    // bands are independent unless the draw samples its own target.
+    class RowPool
+    {
+    public:
+        static RowPool &instance()
+        {
+            static RowPool pool;
+            return pool;
+        }
+
+        size_t workerCount() const noexcept { return m_threads.size(); }
+
+        void run(int y0, int y1, const std::function<void(int, int)> &fn)
+        {
+            const int rows = y1 - y0 + 1;
+            const int lanes = static_cast<int>(m_threads.size()) + 1;
+            const int chunkRows = std::max(2, rows / (lanes * 4));
+            {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                m_job = &fn;
+                m_y0 = y0;
+                m_y1 = y1;
+                m_chunkRows = chunkRows;
+                m_chunks = (rows + chunkRows - 1) / chunkRows;
+                m_next.store(0, std::memory_order_relaxed);
+                m_done.store(0, std::memory_order_relaxed);
+                ++m_generation;
+            }
+            m_start.notify_all();
+            work(fn, y0, y1, chunkRows, m_chunks);
+
+            std::unique_lock<std::mutex> lock(m_mutex);
+            m_finished.wait(lock, [this] { return m_done.load(std::memory_order_acquire) >= m_chunks && m_active == 0; });
+            m_job = nullptr;
+        }
+
+    private:
+        RowPool()
+        {
+            const int hardware = static_cast<int>(std::thread::hardware_concurrency());
+            // The game and GS threads each keep a core busy.
+            int count = std::clamp(hardware / 2 - 1, 0, 6);
+            if (const char *value = std::getenv("PS2X_GS_RASTER_THREADS"))
+                count = std::clamp(std::atoi(value), 0, 31);
+            for (int i = 0; i < count; ++i)
+            {
+                const size_t laneIndex = static_cast<size_t>(i) + 1u;
+                m_threads.emplace_back([this, laneIndex]
+                {
+                    t_rasterLane = laneIndex;
+                    loop();
+                });
+            }
+        }
+
+        ~RowPool()
+        {
+            {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                m_stop = true;
+            }
+            m_start.notify_all();
+            for (std::thread &thread : m_threads)
+                thread.join();
+        }
+
+        void work(const std::function<void(int, int)> &fn, int y0, int y1, int chunkRows, int chunks)
+        {
+            for (;;)
+            {
+                const int chunk = m_next.fetch_add(1, std::memory_order_relaxed);
+                if (chunk >= chunks)
+                    return;
+                const int begin = y0 + chunk * chunkRows;
+                fn(begin, std::min(y1, begin + chunkRows - 1));
+                if (m_done.fetch_add(1, std::memory_order_acq_rel) + 1 == chunks)
+                {
+                    std::lock_guard<std::mutex> lock(m_mutex);
+                    m_finished.notify_all();
+                }
+            }
+        }
+
+        void loop()
+        {
+            uint64_t seen = 0;
+            for (;;)
+            {
+                const std::function<void(int, int)> *job;
+                int y0, y1, chunkRows, chunks;
+                {
+                    std::unique_lock<std::mutex> lock(m_mutex);
+                    m_start.wait(lock, [&] { return m_stop || (m_job && m_generation != seen); });
+                    if (m_stop)
+                        return;
+                    seen = m_generation;
+                    job = m_job;
+                    y0 = m_y0;
+                    y1 = m_y1;
+                    chunkRows = m_chunkRows;
+                    chunks = m_chunks;
+                    ++m_active;
+                }
+                work(*job, y0, y1, chunkRows, chunks);
+                {
+                    std::lock_guard<std::mutex> lock(m_mutex);
+                    --m_active;
+                }
+                m_finished.notify_all();
+            }
+        }
+
+        std::vector<std::thread> m_threads;
+        std::mutex m_mutex;
+        std::condition_variable m_start;
+        std::condition_variable m_finished;
+        const std::function<void(int, int)> *m_job = nullptr;
+        int m_y0 = 0, m_y1 = 0, m_chunkRows = 1, m_chunks = 0;
+        int m_active = 0;
+        uint64_t m_generation = 0;
+        bool m_stop = false;
+        std::atomic<int> m_next{0};
+        std::atomic<int> m_done{0};
+    };
+
+    template <typename RowFn>
+    void forEachRowBand(int y0, int y1, int64_t area, bool allowParallel, RowFn &&rows)
+    {
+        constexpr int64_t kMinParallelArea = 2048;
+        if (y1 < y0)
+            return;
+        if (!allowParallel || area < kMinParallelArea || y1 - y0 < 8 || RowPool::instance().workerCount() == 0)
+        {
+            rows(y0, y1);
+            return;
+        }
+        const std::function<void(int, int)> fn = std::ref(rows);
+        RowPool::instance().run(y0, y1, fn);
+    }
+
+    // Byte span of whole GS pages touched by rows [y0, y1] of a buffer. One page
+    // of slack covers base pointers that are not page aligned.
+    struct VramSpan
+    {
+        uint64_t start;
+        uint64_t end;
+    };
+
+    VramSpan bufferSpan(uint32_t baseBlock, uint32_t bw, uint8_t psm, uint32_t y0, uint32_t y1, uint32_t width)
+    {
+        constexpr uint64_t kPage = 8192u;
+        const uint32_t bpp = bitsPerPixel(psm);
+        const uint32_t pageW = bpp >= 16u ? 64u : 128u;
+        const uint32_t pageH = bpp == 32u ? 32u : (bpp == 4u ? 128u : 64u);
+        const uint64_t pagesPerRow = std::max<uint32_t>(1u, (std::max<uint32_t>(bw, 1u) * 64u) / pageW);
+        const uint64_t extraCols = width > pagesPerRow * pageW ? (width + pageW - 1u) / pageW : 0u;
+        const uint64_t base = static_cast<uint64_t>(baseBlock) * 256u;
+        const uint64_t slack = (baseBlock % 32u) != 0u ? kPage : 0u;
+        return {base + (y0 / pageH) * pagesPerRow * kPage,
+                base + ((y1 / pageH) + 1u) * pagesPerRow * kPage + extraCols * kPage + slack};
+    }
+
+    bool spansOverlap(VramSpan a, VramSpan b)
+    {
+        constexpr uint64_t kVramBytes = 4u * 1024u * 1024u;
+        if (a.end > kVramBytes || b.end > kVramBytes)
+            return true;
+        return a.start < b.end && b.start < a.end;
+    }
+
+    bool depthBufferUsed(const GSContext &ctx)
+    {
+        const uint32_t ztst = static_cast<uint32_t>((ctx.test >> 17) & 3u);
+        return ztst >= 2u || (ztst == 1u && !ctx.zbuf.zmask);
+    }
+
+    VramSpan frameSpan(const GSContext &ctx, int y0, int y1)
+    {
+        return bufferSpan(framePageBaseToBlock(ctx.frame.fbp), ctx.frame.fbw, ctx.frame.psm,
+                          static_cast<uint32_t>(std::max(y0, 0)), static_cast<uint32_t>(std::max(y1, 0)), 0u);
+    }
+
+    VramSpan depthSpan(const GSContext &ctx, int y0, int y1)
+    {
+        return bufferSpan(framePageBaseToBlock(ctx.zbuf.zbp), ctx.frame.fbw, ctx.zbuf.psm,
+                          static_cast<uint32_t>(std::max(y0, 0)), static_cast<uint32_t>(std::max(y1, 0)), 0u);
+    }
+
+    // Texel rectangle a primitive can read. Games often declare TW/TH larger
+    // than the image, so the declared size alone flags many false overlaps.
+    struct TexelBounds
+    {
+        float u0, u1, v0, v1;
+    };
+
+    void narrowAxis(float lo, float hi, uint32_t size, uint8_t wrap, uint32_t &outLo, uint32_t &outHi)
+    {
+        const float maxCoord = static_cast<float>(size) - 1.0f;
+        lo = std::floor(lo) - 1.0f;
+        hi = std::ceil(hi) + 1.0f;
+        if (wrap == 1u)
+        {
+            lo = std::clamp(lo, 0.0f, maxCoord);
+            hi = std::clamp(hi, 0.0f, maxCoord);
+        }
+        if (wrap >= 2u || !(lo >= 0.0f && hi <= maxCoord && lo <= hi))
+        {
+            outLo = 0u;
+            outHi = size - 1u;
+            return;
+        }
+        outLo = static_cast<uint32_t>(lo);
+        outHi = static_cast<uint32_t>(hi);
+    }
+
+    VramSpan textureSpan(const GSDrawState &state, const TexelBounds &bounds)
+    {
+        const auto &ctx = state.context;
+        const uint32_t texW = std::max<uint32_t>(state.textureWidth, 1u);
+        const uint32_t texH = std::max<uint32_t>(state.textureHeight, 1u);
+        uint32_t u0, u1, v0, v1;
+        narrowAxis(bounds.u0, bounds.u1, texW, static_cast<uint8_t>(ctx.clamp & 3u), u0, u1);
+        narrowAxis(bounds.v0, bounds.v1, texH, static_cast<uint8_t>((ctx.clamp >> 2) & 3u), v0, v1);
+        (void)u0;
+        return bufferSpan(ctx.tex0.tbp0, ctx.tex0.tbw, ctx.tex0.psm, v0, v1, u1 + 1u);
+    }
+
+    bool textureMayOverlapTargets(const GSDrawState &state, int y0, int y1, const TexelBounds &bounds)
+    {
+        const auto &ctx = state.context;
+        const VramSpan texture = textureSpan(state, bounds);
+        if (spansOverlap(texture, frameSpan(ctx, y0, y1)))
+            return true;
+        return depthBufferUsed(ctx) && spansOverlap(texture, depthSpan(ctx, y0, y1));
+    }
+
+    bool canSplitRows(const GSDrawState &state, bool selfSampling, int y0, int y1)
+    {
+        if (selfSampling)
+            return false;
+        const auto &ctx = state.context;
+        return !depthBufferUsed(ctx) || !spansOverlap(frameSpan(ctx, y0, y1), depthSpan(ctx, y0, y1));
+    }
+
     uint8_t lerpChannel(uint8_t c00, uint8_t c10, uint8_t c01, uint8_t c11, float fx, float fy)
     {
         const float top = static_cast<float>(c00) + (static_cast<float>(c10) - static_cast<float>(c00)) * fx;
         const float bottom = static_cast<float>(c01) + (static_cast<float>(c11) - static_cast<float>(c01)) * fx;
-        return clampU8(static_cast<int>(std::lround(top + (bottom - top) * fy)));
+        // Non-negative, so this matches std::lround without the CRT call.
+        return clampU8(static_cast<int>(static_cast<double>(top + (bottom - top) * fy) + 0.5));
     }
 }
 
@@ -323,11 +715,10 @@ namespace
 
         outWidth = (dw + 1u) / (magh + 1u);
         outHeight = dh + 1u;
-        if (outWidth < 64u || outHeight < 64u)
-        {
+        if (outWidth < 64u)
             outWidth = kDefaultDisplayWidth;
+        if (outHeight < 64u)
             outHeight = kDefaultDisplayHeight;
-        }
         outWidth = std::min<uint32_t>(outWidth, kHostFrameWidth);
         outHeight = std::min<uint32_t>(outHeight, kHostFrameHeight);
     }
@@ -448,6 +839,8 @@ GSCpuBackend::GSCpuBackend()
     static std::once_flag lookupTablesOnce;
     std::call_once(lookupTablesOnce, []()
                    { InitLookupTables(); });
+    for (size_t i = 0; i <= RowPool::instance().workerCount(); ++i)
+        m_lanes.push_back(std::make_unique<RasterLane>());
     for (size_t i = 0; i < kPsmHandlerCount; ++i)
     {
         switch (i)
@@ -511,6 +904,21 @@ GSCpuBackend::GSCpuBackend()
         }
     }
     Reset();
+    if (const char *linear = std::getenv("PS2X_GS_LINEAR"); linear != nullptr && linear[0] == '0')
+        forEachLane([](RasterLane &entry) { entry.linear.SetEnabled(false); });
+}
+
+void GSCpuBackend::SetDeferTriangles(bool enabled)
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (!enabled)
+        FlushDeferredUnlocked();
+    m_deferTriangles = enabled;
+}
+
+GSCpuBackend::RasterLane &GSCpuBackend::lane()
+{
+    return *m_lanes[t_rasterLane < m_lanes.size() ? t_rasterLane : 0u];
 }
 
 void GSCpuBackend::Initialize(uint8_t *vram, uint32_t vramSize)
@@ -533,14 +941,139 @@ void GSCpuBackend::Reset()
 void GSCpuBackend::ResetUnlocked()
 {
     m_clut.fill(0u);
+    m_gpuClutHash = 0;
+    m_clutHashed = false;
+    for (ClutMemo &memo : m_clutMemo)
+        memo.key = UINT32_MAX;
     m_clutCbp.fill(0u);
-    m_texturePageCache.Invalidate();
+    m_deferred.clear();
+    m_deferredTextures.clear();
+    forEachLane([](RasterLane &entry)
+    {
+        entry.pages.Invalidate();
+        entry.linear.DropAll();
+        entry.linear.Resume();
+    });
     m_transfer = {};
     m_transfer.direction = 3u;
     m_transferState = {};
     m_transferState.direction = 3u;
     m_localToHostBuffer.clear();
     m_localToHostReadPos = 0u;
+    if (m_gpu)
+    {
+        m_gpu->Sync(GpuOps());
+        m_gpu->InvalidateAll();
+        m_gpu->NoteClut(m_gpuClutHash);
+    }
+}
+
+GsGpuRaster::Ops GSCpuBackend::GpuOps() const
+{
+    GsGpuRaster::Ops ops;
+    ops.user = const_cast<GSCpuBackend *>(this);
+    ops.readPixel = &GSCpuBackend::GpuReadPixel;
+    ops.writePixel = &GSCpuBackend::GpuWritePixel;
+    ops.expandTexture = &GSCpuBackend::GpuExpandTexture;
+    ops.vram = m_vram;
+    ops.vramSize = m_vramSize;
+    return ops;
+}
+
+uint32_t GSCpuBackend::GpuReadPixel(void *user, uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y)
+{
+    return static_cast<GSCpuBackend *>(user)->ReadVramUnlocked(psm, base, bw, x, y);
+}
+
+void GSCpuBackend::GpuWritePixel(void *user, uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y, uint32_t value)
+{
+    static_cast<GSCpuBackend *>(user)->WriteVramDrawUnlocked(psm, base, bw, x, y, value);
+}
+
+void GSCpuBackend::GpuExpandTexture(void *user, const GSDrawState &state, uint32_t *dst, uint32_t width, uint32_t height)
+{
+    auto *self = static_cast<GSCpuBackend *>(user);
+    const GSTex0Reg &tex = state.context.tex0;
+    const uint32_t bw = std::max<uint32_t>(tex.tbw, 1u);
+    const bool fourBit = isFourBitIndexedPsm(tex.psm);
+    const bool indexed = fourBit || isEightBitIndexedPsm(tex.psm);
+    const bool sixteen = tex.psm == GS_PSM_CT16 || tex.psm == GS_PSM_CT16S || tex.psm == GS_PSM_Z16 || tex.psm == GS_PSM_Z16S;
+    uint32_t decoded[256]{};
+    if (indexed)
+    {
+        const uint32_t entries = fourBit ? 16u : 256u;
+        for (uint32_t i = 0; i < entries; ++i)
+            decoded[i] = self->LookupCLUT(state, static_cast<uint8_t>(i), tex.cpsm, tex.csm, tex.csa, tex.psm);
+    }
+    const uint32_t indexMask = fourBit ? 0x0Fu : 0xFFu;
+    for (uint32_t y = 0; y < height; ++y)
+    {
+        uint32_t *row = dst + static_cast<size_t>(y) * width;
+        for (uint32_t x = 0; x < width; ++x)
+        {
+            const uint32_t raw = self->ReadVramUnlocked(tex.psm, tex.tbp0, bw, x, y);
+            if (indexed)
+                row[x] = decoded[raw & indexMask];
+            else if (sixteen)
+                row[x] = applyTexa(state.texa, tex.psm, Rgba5551ToRgba8888(static_cast<uint16_t>(raw)));
+            else if (tex.psm == GS_PSM_CT24 || tex.psm == GS_PSM_Z24)
+                row[x] = applyTexa(state.texa, tex.psm, raw & 0x00FFFFFFu);
+            else
+                row[x] = applyTexa(state.texa, tex.psm, raw);
+        }
+    }
+}
+
+void GSCpuBackend::SyncGpu() const
+{
+    if (!m_gpu || !m_gpu->Sync(GpuOps()))
+        return;
+    const_cast<GSCpuBackend *>(this)->forEachLane([](RasterLane &entry)
+    {
+        entry.pages.Invalidate();
+        entry.linear.DropAll();
+    });
+}
+
+void GSCpuBackend::ReleaseGpuTargets()
+{
+    SyncGpu();
+    if (!m_gpu)
+        return;
+    m_gpu->InvalidateAll();
+    forEachLane([](RasterLane &entry)
+    {
+        entry.pages.Invalidate();
+        entry.linear.DropAll();
+    });
+}
+
+void GSCpuBackend::NoteGpuWrite(uint32_t beginBlock, uint32_t endBlock)
+{
+    if (!m_gpu)
+        return;
+    m_gpu->InvalidateRange(beginBlock, endBlock, GpuOps());
+    forEachLane([](RasterLane &entry)
+    {
+        entry.pages.Invalidate();
+        entry.linear.DropAll();
+    });
+}
+
+bool GSCpuBackend::DrawOnGpu(const GSPrimitiveBatch &batch)
+{
+    if (!m_gpuTried)
+    {
+        m_gpuTried = true;
+        m_gpu = GsGpuRaster::Create();
+    }
+    if (!m_gpu)
+        return false;
+    FlushDeferredUnlocked();
+    if (m_gpu->Draw(batch, GpuOps()))
+        return true;
+    ReleaseGpuTargets();
+    return false;
 }
 
 void GSCpuBackend::Submit(const GSPrimitiveBatch &batch)
@@ -548,7 +1081,38 @@ void GSCpuBackend::Submit(const GSPrimitiveBatch &batch)
     std::lock_guard<std::mutex> lock(m_mutex);
     if (!m_vram || batch.vertexCount == 0u)
         return;
+    if (DrawOnGpu(batch))
+        return;
+    if (TryDeferTriangle(batch))
+        return;
+    FlushDeferredUnlocked();
     DrawPrimitive(batch);
+}
+
+void GSCpuBackend::SubmitTriangles(const GSDrawState &state, const GSVertex *vertices, uint32_t count)
+{
+    GSPrimitiveBatch batch;
+    batch.state = state;
+    batch.vertexCount = 3u;
+    for (uint32_t i = 0u; i + 2u < count;)
+    {
+        if (m_gpu)
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            if (!m_vram)
+                return;
+            FlushDeferredUnlocked();
+            i += m_gpu->DrawTriangles(state, vertices + i, count - i, GpuOps());
+            if (i + 2u >= count)
+                return;
+        }
+        // No GPU raster yet, or one it cannot take.
+        batch.vertices[0] = vertices[i];
+        batch.vertices[1] = vertices[i + 1u];
+        batch.vertices[2] = vertices[i + 2u];
+        Submit(batch);
+        i += 3u;
+    }
 }
 
 void GSCpuBackend::LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut)
@@ -585,6 +1149,7 @@ void GSCpuBackend::LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut)
         return;
     }
 
+    FlushDeferredUnlocked();
     LoadClutUnlocked(tex0, texclut);
 }
 
@@ -603,8 +1168,71 @@ void GSCpuBackend::LoadClutUnlocked(const GSTex0Reg &tex0, const GSTexClutReg &t
     const bool loadCsm1Suffix = tex0.csm == 0u && thirtyTwoBit && !fourBit;
     const uint32_t firstEntry = loadCsm1Suffix ? destinationBase : 0u;
 
-    for (uint32_t entry = firstEntry; entry < entryCount; ++entry)
+    // CSM1 sources are blocks 0-3 (CT32) or 0-1 (CT16/CT16S) of the page at CBP.
+    const ClutMemo *memo = nullptr;
+    const uint32_t sourceByte = static_cast<uint32_t>(tex0.cbp) * 256u;
+    if (tex0.csm == 0u && sourceByte + kClutSourceBytes <= m_vramSize)
     {
+        ClutMemo &slot = m_clutMemo[(tex0.cbp ^ (tex0.cbp >> 6u)) % m_clutMemo.size()];
+        const uint32_t key = static_cast<uint32_t>(tex0.cbp) | (static_cast<uint32_t>(tex0.cpsm) << 14u) |
+                             (fourBit ? 1u << 20u : 0u);
+        if (slot.key != key || std::memcmp(slot.source.data(), m_vram + sourceByte, kClutSourceBytes) != 0)
+        {
+            slot.key = key;
+            std::memcpy(slot.source.data(), m_vram + sourceByte, kClutSourceBytes);
+            lane().pages.Invalidate(); // read live VRAM, as the bytes above
+            for (uint32_t entry = 0; entry < entryCount; ++entry)
+            {
+                const uint32_t sourceIndex = swizzleClutIndexCSM1(entry);
+                slot.entries[entry] = ReadTextureVramUnlocked(tex0.cpsm, tex0.cbp, 1u, sourceIndex & 0x0Fu, sourceIndex >> 4u);
+            }
+        }
+        memo = &slot;
+    }
+
+    bool changed = false;
+    const auto store = [&](uint32_t destination, uint16_t value)
+    {
+        changed |= m_clut[destination] != value;
+        m_clut[destination] = value;
+    };
+    // The usual load: whole entries from the memo to a run that does not wrap.
+    // Eight at a time, low halves to the run and high halves 256 further.
+    uint32_t remaining = firstEntry;
+    const uint32_t runStart = loadCsm1Suffix ? firstEntry : destinationBase;
+    if (memo && firstEntry < entryCount && runStart + (entryCount - firstEntry) <= (sixteenBit ? 512u : 256u))
+    {
+        __m128i different = _mm_setzero_si128();
+        const auto storeEight = [&](uint32_t destination, __m128i values)
+        {
+            __m128i *to = reinterpret_cast<__m128i *>(m_clut.data() + destination);
+            different = _mm_or_si128(different, _mm_xor_si128(_mm_loadu_si128(to), values));
+            _mm_storeu_si128(to, values);
+        };
+        for (; remaining < entryCount; remaining += 8u) // both ends are multiples of 16
+        {
+            const __m128i a = _mm_loadu_si128(reinterpret_cast<const __m128i *>(memo->entries.data() + remaining));
+            const __m128i b = _mm_loadu_si128(reinterpret_cast<const __m128i *>(memo->entries.data() + remaining + 4u));
+            const uint32_t destination = runStart + (remaining - firstEntry);
+            // Sign-extended first, so the signed pack keeps all 16 bits.
+            storeEight(destination, _mm_packs_epi32(_mm_srai_epi32(_mm_slli_epi32(a, 16), 16),
+                                                    _mm_srai_epi32(_mm_slli_epi32(b, 16), 16)));
+            if (!sixteenBit)
+                storeEight(destination + 256u, _mm_packs_epi32(_mm_srai_epi32(a, 16), _mm_srai_epi32(b, 16)));
+        }
+        changed = _mm_movemask_epi8(_mm_cmpeq_epi8(different, _mm_setzero_si128())) != 0xFFFF;
+    }
+    for (uint32_t entry = remaining; entry < entryCount; ++entry)
+    {
+        if (memo)
+        {
+            const uint32_t raw = memo->entries[entry];
+            const uint32_t destination = (loadCsm1Suffix ? entry : destinationBase + entry) & (sixteenBit ? 0x1FFu : 0x0FFu);
+            store(destination, static_cast<uint16_t>(raw & 0xFFFFu));
+            if (!sixteenBit)
+                store(destination + 256u, static_cast<uint16_t>(raw >> 16u));
+            continue;
+        }
         uint32_t sourceX = 0u;
         uint32_t sourceY = 0u;
         uint32_t sourceWidth = 1u;
@@ -626,35 +1254,84 @@ void GSCpuBackend::LoadClutUnlocked(const GSTex0Reg &tex0, const GSTexClutReg &t
         const uint32_t destination = (loadCsm1Suffix ? entry : destinationBase + entry) & (sixteenBit ? 0x1FFu : 0x0FFu);
         if (sixteenBit)
         {
-            m_clut[destination] = static_cast<uint16_t>(raw);
+            store(destination, static_cast<uint16_t>(raw));
         }
         else
         {
-            m_clut[destination] = static_cast<uint16_t>(raw & 0xFFFFu);
-            m_clut[destination + 256u] = static_cast<uint16_t>(raw >> 16u);
+            store(destination, static_cast<uint16_t>(raw & 0xFFFFu));
+            store(destination + 256u, static_cast<uint16_t>(raw >> 16u));
         }
     }
+    if (changed)
+        m_clutHashed = false;
+    if (!m_gpu || m_clutHashed)
+        return;
+    // Four independent lanes of 8 bytes, folded at the end.
+    static_assert(sizeof(m_clut) % 32u == 0u);
+    uint64_t lanes[4] = {14695981039346656037ull, 0x9E3779B97F4A7C15ull, 0xC2B2AE3D27D4EB4Full, 0x165667B19E3779F9ull};
+    const uint8_t *clutBytes = reinterpret_cast<const uint8_t *>(m_clut.data());
+    for (size_t at = 0; at < sizeof(m_clut); at += 32u)
+    {
+        uint64_t words[4];
+        std::memcpy(words, clutBytes + at, sizeof(words));
+        for (int i = 0; i < 4; ++i)
+        {
+            const uint64_t mixed = (lanes[i] ^ words[i]) * 0x9FB21C651E98DF25ull;
+            lanes[i] = mixed ^ (mixed >> 32u);
+        }
+    }
+    uint64_t hash = 14695981039346656037ull;
+    for (const uint64_t value : lanes)
+    {
+        hash = (hash ^ value) * 0x9FB21C651E98DF25ull;
+        hash ^= hash >> 29u;
+    }
+    m_clutHashed = true;
+    if (hash == m_gpuClutHash)
+        return;
+    m_gpuClutHash = hash;
+    m_gpu->NoteClut(hash);
 }
 
 void GSCpuBackend::Flush()
 {
-    // CPU backend is immediate. GPU backends may submit command buffers here.
+    std::lock_guard<std::mutex> lock(m_mutex);
+    FlushDeferredUnlocked();
+}
+
+void GSCpuBackend::LatchPresent(uint32_t fbp)
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    FlushDeferredUnlocked();
+    if (m_gpu)
+        m_gpu->LatchPresent(fbp);
 }
 
 void GSCpuBackend::TextureFlush()
 {
     std::lock_guard<std::mutex> lock(m_mutex);
-    m_texturePageCache.Invalidate();
+    FlushDeferredUnlocked();
+    forEachLane([](RasterLane &entry)
+    {
+        entry.pages.Invalidate();
+        entry.linear.DropAll();
+    });
+    // A flush means writes before it are visible. Those writes already dropped
+    // the textures they overlapped. The CLUT changes on its own hash.
 }
 
 void GSCpuBackend::Sync(GSSyncReason)
 {
-    // CPU backend is immediate. GPU backends may wait on fences/readbacks here.
+    std::lock_guard<std::mutex> lock(m_mutex);
+    FlushDeferredUnlocked();
+    SyncGpu();
 }
 
 uint32_t GSCpuBackend::ReadVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y) const
 {
     std::lock_guard<std::mutex> lock(m_mutex);
+    FlushDeferredUnlocked();
+    SyncGpu();
     return ReadVramUnlocked(psm, base, bw, x, y);
 }
 
@@ -670,12 +1347,41 @@ uint32_t GSCpuBackend::ReadTextureVramUnlocked(uint32_t psm, uint32_t base, uint
     if (!m_vram)
         return 0u;
 
-    return GSMem::ReadTexture(m_texturePageCache, m_vram, psm, base, bw, x, y);
+    return GSMem::ReadTexture(lane().pages, m_vram, psm, base, bw, x, y);
 }
 
 void GSCpuBackend::WriteVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y, uint32_t value)
 {
     std::lock_guard<std::mutex> lock(m_mutex);
+    FlushDeferredUnlocked();
+    const uint32_t begin = base & ~31u;
+    const uint32_t rows = y / 32u + 2u;
+    const uint32_t paddedEnd = begin + std::max(64u, bw * 32u * rows);
+    if (m_gpu)
+    {
+        // The padded span covers the frame the GPU is drawing. A texture only
+        // loses its copy when the written page actually overlaps it.
+        m_gpu->InvalidateTargets(begin, paddedEnd);
+        uint16_t physA = 0u;
+        uint16_t physB = 0u;
+        if (physicalPages(psm, base, bw, x, y, physA, physB))
+        {
+            const uint32_t pageA = static_cast<uint32_t>(physA) * 32u;
+            const uint32_t pageB = physB == GSMem::LinearTextureCache::kNoPage
+                                       ? pageA + 32u
+                                       : (static_cast<uint32_t>(std::max(physA, physB)) + 1u) * 32u;
+            m_gpu->InvalidateTextures(std::min(pageA, pageB), std::max(pageA + 32u, pageB));
+        }
+        else
+            m_gpu->InvalidateTextures(begin, paddedEnd);
+    }
+    // The page buffer keeps its texels until TEXFLUSH, as on the GS.
+    forEachLane([this](RasterLane &entry)
+    {
+        if (m_gpu)
+            entry.pages.Invalidate();
+        entry.linear.DropAll();
+    });
     WriteVramUnlocked(psm, base, bw, x, y, value);
 }
 
@@ -684,11 +1390,52 @@ void GSCpuBackend::WriteVramUnlocked(uint32_t psm, uint32_t base, uint32_t bw, u
     if (!m_vram)
         return;
     m_writeVramFuncs[psm & 0x3Fu](m_vram, base, bw, x, y, value);
+    uint16_t physA = 0u;
+    uint16_t physB = 0u;
+    const bool paged = physicalPages(psm, base, bw, x, y, physA, physB);
+    forEachLane([&](RasterLane &entry)
+    {
+        if (paged)
+            entry.linear.NoteWrite(physA, physB);
+        else
+            entry.linear.DropAll();
+    });
+}
+
+void GSCpuBackend::WriteVramDrawUnlocked(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y, uint32_t value)
+{
+    m_writeVramFuncs[psm & 0x3Fu](m_vram, base, bw, x, y, value);
+}
+
+void GSCpuBackend::InvalidateDrawTargets(const GSDrawState &state)
+{
+    const auto &ctx = state.context;
+    const int y0 = ctx.scissor.y0;
+    const int y1 = ctx.scissor.y1;
+    const int x1 = ctx.scissor.x1;
+    auto invalidate = [&](uint32_t psm, uint32_t base)
+    {
+        uint32_t first = 0u;
+        uint32_t count = 0u;
+        const bool paged = targetPageRange(psm, base, ctx.frame.fbw, y0, y1, x1, first, count);
+        forEachLane([&](RasterLane &entry)
+        {
+            if (paged)
+                entry.linear.NoteWriteRange(first, count);
+            else
+                entry.linear.DropAll();
+        });
+    };
+    invalidate(ctx.frame.psm, framePageBaseToBlock(ctx.frame.fbp));
+    if (!ctx.zbuf.zmask)
+        invalidate(ctx.zbuf.psm, framePageBaseToBlock(ctx.zbuf.zbp));
 }
 
 void GSCpuBackend::SnapshotVram(std::vector<uint8_t> &out) const
 {
     std::lock_guard<std::mutex> lock(m_mutex);
+    FlushDeferredUnlocked();
+    SyncGpu();
     if (!m_vram || m_vramSize == 0u)
     {
         out.clear();
@@ -710,8 +1457,10 @@ GSTransferSnapshot GSCpuBackend::GetTransferSnapshot() const
 
 void GSCpuBackend::DrawPrimitive(const GSPrimitiveBatch &batch)
 {
+    forEachLane([](RasterLane &entry) { entry.linear.BeginDraw(); });
     const GSDrawState &state = batch.state;
     const auto &ctx = state.context;
+    InvalidateDrawTargets(state);
     PS2_IF_AGRESSIVE_LOGS({
         const uint32_t primitiveIndex = s_debugPrimitiveCount.fetch_add(1u, std::memory_order_relaxed);
         if (primitiveIndex < 64u)
@@ -830,7 +1579,12 @@ void GSCpuBackend::DrawPrimitive(const GSPrimitiveBatch &batch)
         break;
     case GS_PRIM_LINE:
     case GS_PRIM_LINESTRIP:
+        // Lines do not check whether they sample their own target.
+        if (state.prim.tme)
+            lane().linear.Suspend();
         DrawLine(batch);
+        if (state.prim.tme)
+            lane().linear.Resume();
         break;
     case GS_PRIM_POINT:
     {
@@ -1003,12 +1757,12 @@ void GSCpuBackend::WritePixel(const GSDrawState &state, int x, int y, int z, uin
             pixel = Rgba8888ToRgba5551(pixel);
         }
 
-        WriteVramUnlocked(fpsm, fbp, fbw, x, y, pixel);
+        WriteVramDrawUnlocked(fpsm, fbp, fbw, x, y, pixel);
     }
 
     if (writeMask.writeDepth && !ctx.zbuf.zmask)
     {
-        WriteVramUnlocked(zpsm, zbp, fbw, x, y, z);
+        WriteVramDrawUnlocked(zpsm, zbp, fbw, x, y, z);
     }
 }
 
@@ -1088,7 +1842,21 @@ uint32_t GSCpuBackend::SampleTexture(const GSDrawState &state, float s, float t,
         sampleU = wrapTextureCoordinate(sampleU, texW, wrapU, minU, maxU);
         sampleV = wrapTextureCoordinate(sampleV, texH, wrapV, minV, maxV);
 
-        u32 out = ReadTextureVramUnlocked(tex.psm, tex.tbp0, tex.tbw, sampleU, sampleV);
+        u32 out = 0u;
+        uint32_t pageW = 0u;
+        uint32_t pageH = 0u;
+        if (sampleU >= 0 && sampleV >= 0)
+        {
+            if (const uint32_t *page = CachedTexturePage(tex.psm, tex.tbp0, tex.tbw,
+                                                         static_cast<uint32_t>(sampleU), static_cast<uint32_t>(sampleV),
+                                                         pageW, pageH))
+            {
+                const uint32_t lx = static_cast<uint32_t>(sampleU) % pageW;
+                const uint32_t ly = static_cast<uint32_t>(sampleV) % pageH;
+                return applyTexa(state.texa, tex.psm, page[ly * pageW + lx]);
+            }
+        }
+        out = ReadTextureVramUnlocked(tex.psm, tex.tbp0, tex.tbw, static_cast<u32>(sampleU), static_cast<u32>(sampleV));
 
         switch (tex.psm)
         {
@@ -1159,6 +1927,213 @@ uint32_t GSCpuBackend::SampleTexture(const GSDrawState &state, float s, float t,
            (static_cast<uint32_t>(a) << 24);
 }
 
+const uint32_t *GSCpuBackend::CachedTexturePage(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y,
+                                                 uint32_t &pageW, uint32_t &pageH)
+{
+    if (!linearPageExtent(psm, pageW, pageH) || pageW == 0u || pageH == 0u)
+        return nullptr;
+    GSMem::LinearTextureCache &cache = lane().linear;
+    if (!cache.Active())
+        return nullptr;
+
+    const uint64_t key = linearPageKey(psm, base, bw, x, y, pageW, pageH);
+    if (const uint32_t *recent = cache.Recent(key))
+        return recent;
+    const uint32_t pageX = x / pageW;
+    const uint32_t pageY = y / pageH;
+    const uint32_t pixelCount = pageW * pageH;
+    uint16_t physA = 0u;
+    uint16_t physB = 0u;
+    if (!physicalPages(psm, base, bw, x, y, physA, physB))
+        return nullptr;
+    return cache.Lookup(key, physA, physB, pixelCount, [&](uint32_t index)
+    {
+        const uint32_t lx = index % pageW;
+        const uint32_t ly = index / pageW;
+        uint32_t raw = ReadVramUnlocked(psm, base, bw, pageX * pageW + lx, pageY * pageH + ly);
+        if (psm == GS_PSM_CT16 || psm == GS_PSM_CT16S || psm == GS_PSM_Z16 || psm == GS_PSM_Z16S)
+            raw = Rgba5551ToRgba8888(static_cast<uint16_t>(raw));
+        else if (psm == GS_PSM_CT24 || psm == GS_PSM_Z24)
+            raw &= 0x00FFFFFFu;
+        return raw;
+    });
+}
+
+bool GSCpuBackend::DrawSpriteFast(const GSPrimitiveBatch &batch, int drawX0, int drawY0, int drawX1, int drawY1,
+                                  int originX, int originY, int spanX, int spanY, uint32_t z)
+{
+    const GSDrawState &state = batch.state;
+    if (!simpleSpriteWrite(state) || drawX0 < 0 || drawY0 < 0 || (state.prim.tme && !state.prim.fst))
+        return false;
+
+    const auto &ctx = state.context;
+    const bool writeZ = !ctx.zbuf.zmask;
+    const u32 fbp = GSInternal::framePageBaseToBlock(ctx.frame.fbp);
+    const u32 fbw = std::max<u32>(ctx.frame.fbw, 1u);
+    const u32 fpsm = ctx.frame.psm;
+    const u32 zbp = GSInternal::framePageBaseToBlock(ctx.zbuf.zbp);
+    const u32 zpsm = ctx.zbuf.psm;
+    const bool forceAlpha = (ctx.fba & 1ull) != 0ull && fpsm != GS_PSM_CT24;
+    uint8_t r = batch.vertices[1].r;
+    uint8_t g = batch.vertices[1].g;
+    uint8_t b = batch.vertices[1].b;
+    uint8_t a = batch.vertices[1].a;
+
+    const auto writeColor = [&](int x, int y, uint32_t pixel)
+    {
+        if (forceAlpha)
+            pixel |= 0x80000000u;
+        WriteVramDrawUnlocked(fpsm, fbp, fbw, static_cast<uint32_t>(x), static_cast<uint32_t>(y), pixel);
+        if (writeZ)
+            WriteVramDrawUnlocked(zpsm, zbp, fbw, static_cast<uint32_t>(x), static_cast<uint32_t>(y), z);
+    };
+
+    if (!state.prim.tme)
+    {
+        const uint32_t pixel = pack32(r, g, b, a);
+        for (int y = drawY0; y <= drawY1; ++y)
+            for (int x = drawX0; x <= drawX1; ++x)
+                writeColor(x, y, pixel);
+        return true;
+    }
+
+    const GSVertex &v0 = batch.vertices[0];
+    const GSVertex &v1 = batch.vertices[1];
+    const auto &tex = ctx.tex0;
+    const int texW = std::max<int>(state.textureWidth, 1);
+    const int texH = std::max<int>(state.textureHeight, 1);
+    float u0f = 0.0f;
+    float v0f = 0.0f;
+    float u1f = 0.0f;
+    float v1f = 0.0f;
+    if (state.prim.fst)
+    {
+        u0f = static_cast<float>(v0.u >> 4);
+        v0f = static_cast<float>(v0.v >> 4);
+        u1f = static_cast<float>(v1.u >> 4);
+        v1f = static_cast<float>(v1.v >> 4);
+    }
+    const TexelBounds bounds{std::min(u0f, u1f), std::max(u0f, u1f), std::min(v0f, v1f), std::max(v0f, v1f)};
+    const bool selfSampling = textureMayOverlapTargets(state, drawY0, drawY1, bounds);
+    if (selfSampling)
+        lane().linear.Suspend();
+
+    const uint64_t clamp = ctx.clamp;
+    const uint8_t wrapU = static_cast<uint8_t>(clamp & 0x3u);
+    const uint8_t wrapV = static_cast<uint8_t>((clamp >> 2) & 0x3u);
+    const uint16_t minU = static_cast<uint16_t>((clamp >> 4) & 0x3FFu);
+    const uint16_t maxU = static_cast<uint16_t>((clamp >> 14) & 0x3FFu);
+    const uint16_t minV = static_cast<uint16_t>((clamp >> 24) & 0x3FFu);
+    const uint16_t maxV = static_cast<uint16_t>((clamp >> 34) & 0x3FFu);
+    const float spriteW = static_cast<float>(std::max(spanX, 1));
+    const float spriteH = static_cast<float>(std::max(spanY, 1));
+    const bool span4 = state.prim.fst && !state.linearFilter && tex.psm == GS_PSM_CT32 &&
+                       (tex.tfx == 0u || tex.tfx == 1u) && !selfSampling;
+    const bool textureHasAlpha = tex.tcc != 0u;
+
+    const auto mapPoint = [&](int x, int y, int &outU, int &outV)
+    {
+        const float tx = (static_cast<float>(x - originX) + 0.5f) / spriteW;
+        const float ty = (static_cast<float>(y - originY) + 0.5f) / spriteH;
+        const float texUf = u0f + (u1f - u0f) * tx;
+        const float texVf = v0f + (v1f - v0f) * ty;
+        const int fixedU = clampInt(static_cast<int>(texUf * 16.0f + 0.5f), 0, 0xFFFF);
+        const int fixedV = clampInt(static_cast<int>(texVf * 16.0f + 0.5f), 0, 0xFFFF);
+        outU = wrapTextureCoordinate(fixedU / 16, texW, wrapU, minU, maxU);
+        outV = wrapTextureCoordinate(fixedV / 16, texH, wrapV, minV, maxV);
+        return outU >= 0 && outV >= 0;
+    };
+
+    const auto shadeTexel = [&](uint32_t texel) -> uint32_t
+    {
+        const TextureCombineResult color = combineTexture(tex, r, g, b, a,
+                                                          static_cast<uint8_t>(texel & 0xFFu),
+                                                          static_cast<uint8_t>((texel >> 8) & 0xFFu),
+                                                          static_cast<uint8_t>((texel >> 16) & 0xFFu),
+                                                          static_cast<uint8_t>((texel >> 24) & 0xFFu));
+        return pack32(color.r, color.g, color.b, color.a);
+    };
+
+    for (int y = drawY0; y <= drawY1; ++y)
+    {
+        for (int x = drawX0; x <= drawX1;)
+        {
+            int u0 = 0;
+            int v0s = 0;
+            if (span4 && x + 3 <= drawX1 && mapPoint(x, y, u0, v0s))
+            {
+                int u1 = 0, u2 = 0, u3 = 0, v1s = 0, v2s = 0, v3s = 0;
+                if (mapPoint(x + 1, y, u1, v1s) && mapPoint(x + 2, y, u2, v2s) && mapPoint(x + 3, y, u3, v3s) &&
+                    v1s == v0s && v2s == v0s && v3s == v0s &&
+                    u1 == u0 + 1 && u2 == u0 + 2 && u3 == u0 + 3)
+                {
+                    uint32_t pageW = 0u;
+                    uint32_t pageH = 0u;
+                    const uint32_t *page = CachedTexturePage(tex.psm, tex.tbp0, tex.tbw,
+                                                             static_cast<uint32_t>(u0), static_cast<uint32_t>(v0s),
+                                                             pageW, pageH);
+                    const uint32_t lx = page != nullptr ? static_cast<uint32_t>(u0) % pageW : 0u;
+                    if (page != nullptr && lx + 3u < pageW)
+                    {
+                        const uint32_t ly = static_cast<uint32_t>(v0s) % pageH;
+                        const uint32_t *src = page + ly * pageW + lx;
+                        alignas(16) uint32_t shaded[4];
+                        if (tex.tfx == 1u && textureHasAlpha)
+                        {
+                            std::memcpy(shaded, src, sizeof(shaded));
+                        }
+                        else
+                        {
+                            const __m128i texels = _mm_loadu_si128(reinterpret_cast<const __m128i *>(src));
+                            __m128i pixels = texels;
+                            if (tex.tfx == 0u)
+                            {
+                                const __m128i zero = _mm_setzero_si128();
+                                const __m128i scale = _mm_setr_epi16(r, g, b, a, r, g, b, a);
+                                const __m128i cap = _mm_set1_epi16(255);
+                                const auto modulate = [&](__m128i half)
+                                {
+                                    return _mm_min_epi16(_mm_srli_epi16(_mm_mullo_epi16(half, scale), 7), cap);
+                                };
+                                pixels = _mm_packus_epi16(modulate(_mm_unpacklo_epi8(texels, zero)),
+                                                          modulate(_mm_unpackhi_epi8(texels, zero)));
+                            }
+                            if (!textureHasAlpha || tex.tfx == 0u)
+                            {
+                                if (!textureHasAlpha)
+                                {
+                                    pixels = _mm_or_si128(_mm_and_si128(pixels, _mm_set1_epi32(0x00FFFFFF)),
+                                                          _mm_set1_epi32(static_cast<int>(a) << 24));
+                                }
+                            }
+                            _mm_store_si128(reinterpret_cast<__m128i *>(shaded), pixels);
+                        }
+                        for (int i = 0; i < 4; ++i)
+                            writeColor(x + i, y, shaded[i]);
+                        x += 4;
+                        continue;
+                    }
+                }
+            }
+
+            const float tx = (static_cast<float>(x - originX) + 0.5f) / spriteW;
+            const float ty = (static_cast<float>(y - originY) + 0.5f) / spriteH;
+            const float texUf = u0f + (u1f - u0f) * tx;
+            const float texVf = v0f + (v1f - v0f) * ty;
+            const int fixedU = clampInt(static_cast<int>(texUf * 16.0f + 0.5f), 0, 0xFFFF);
+            const int fixedV = clampInt(static_cast<int>(texVf * 16.0f + 0.5f), 0, 0xFFFF);
+            const uint32_t texel = SampleTexture(state, 0.0f, 0.0f, 1.0f,
+                                                 static_cast<uint16_t>(fixedU), static_cast<uint16_t>(fixedV));
+            writeColor(x, y, shadeTexel(texel));
+            ++x;
+        }
+    }
+
+    if (selfSampling)
+        lane().linear.Resume();
+    return true;
+}
+
 void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch)
 {
     const GSDrawState &state = batch.state;
@@ -1202,6 +2177,10 @@ void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch)
     const uint8_t alphaFix = static_cast<uint8_t>((alphaReg >> 32) & 0xFFu);
 
     uint8_t r = v1.r, g = v1.g, b = v1.b, a = v1.a;
+    const int64_t area = static_cast<int64_t>(drawX1 - drawX0 + 1) * (drawY1 - drawY0 + 1);
+
+    if (DrawSpriteFast(batch, drawX0, drawY0, drawX1, drawY1, unclippedX0, unclippedY0, spanX, spanY, z1))
+        return;
 
     if (state.prim.tme)
     {
@@ -1227,6 +2206,10 @@ void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch)
             v1f = (v1.t / q1) * static_cast<float>(texH);
         }
 
+        const TexelBounds bounds{std::min(u0f, u1f), std::max(u0f, u1f), std::min(v0f, v1f), std::max(v0f, v1f)};
+        const bool selfSampling = textureMayOverlapTargets(state, drawY0, drawY1, bounds);
+        if (selfSampling)
+            lane().linear.Suspend();
         float spriteW = static_cast<float>(spanX);
         float spriteH = static_cast<float>(spanY);
         if (spriteW < 1.0f)
@@ -1234,7 +2217,9 @@ void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch)
         if (spriteH < 1.0f)
             spriteH = 1.0f;
 
-        for (int y = drawY0; y <= drawY1; ++y)
+        forEachRowBand(drawY0, drawY1, area, canSplitRows(state, selfSampling, drawY0, drawY1), [&](int bandY0, int bandY1)
+        {
+        for (int y = bandY0; y <= bandY1; ++y)
         {
             float ty = (static_cast<float>(y - unclippedY0) + 0.5f) / spriteH;
             float texVf = v0f + (v1f - v0f) * ty;
@@ -1266,16 +2251,22 @@ void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch)
                 WritePixel(state, x, y, z1, color.r, color.g, color.b, color.a, v1.fog);
             }
         }
+        });
+        if (selfSampling)
+            lane().linear.Resume();
     }
     else
     {
-        for (int y = drawY0; y <= drawY1; ++y)
-            for (int x = drawX0; x <= drawX1; ++x)
-                WritePixel(state, x, y, z1, r, g, b, a, v1.fog);
+        forEachRowBand(drawY0, drawY1, area, canSplitRows(state, false, drawY0, drawY1), [&](int bandY0, int bandY1)
+        {
+            for (int y = bandY0; y <= bandY1; ++y)
+                for (int x = drawX0; x <= drawX1; ++x)
+                    WritePixel(state, x, y, z1, r, g, b, a, v1.fog);
+        });
     }
 }
 
-void GSCpuBackend::DrawTriangle(const GSPrimitiveBatch &batch)
+bool GSCpuBackend::SetupTriangle(const GSPrimitiveBatch &batch, TriangleSetup &setup)
 {
     const GSDrawState &state = batch.state;
     const GSVertex &v0 = batch.vertices[0];
@@ -1305,16 +2296,272 @@ void GSCpuBackend::DrawTriangle(const GSPrimitiveBatch &batch)
 
     float denom = (fy1 - fy2) * (fx0 - fx2) + (fx2 - fx1) * (fy0 - fy2);
     if (std::fabs(denom) < 0.001f)
-        return;
+        return false;
 
-    const float winding = (denom < 0.0f) ? -1.0f : 1.0f;
-    const float invAbsDenom = 1.0f / std::fabs(denom);
+    setup.fx[0] = fx0;
+    setup.fx[1] = fx1;
+    setup.fx[2] = fx2;
+    setup.fy[0] = fy0;
+    setup.fy[1] = fy1;
+    setup.fy[2] = fy2;
+    setup.minX = minX;
+    setup.maxX = maxX;
+    setup.minY = minY;
+    setup.maxY = maxY;
+    setup.winding = (denom < 0.0f) ? -1.0f : 1.0f;
+    setup.invAbsDenom = 1.0f / std::fabs(denom);
+    setup.hasTexture = state.prim.tme != 0u;
+    setup.textureStart = 0u;
+    setup.textureEnd = 0u;
+
+    const VramSpan target = bufferSpan(framePageBaseToBlock(ctx.frame.fbp), ctx.frame.fbw, ctx.frame.psm,
+                                       static_cast<uint32_t>(std::max(minY, 0)), static_cast<uint32_t>(std::max(maxY, 0)),
+                                       static_cast<uint32_t>(std::max(maxX, 0)) + 1u);
+    setup.targetStart = target.start;
+    setup.targetEnd = target.end;
+    if (depthBufferUsed(ctx))
+    {
+        const VramSpan depth = bufferSpan(framePageBaseToBlock(ctx.zbuf.zbp), ctx.frame.fbw, ctx.zbuf.psm,
+                                          static_cast<uint32_t>(std::max(minY, 0)), static_cast<uint32_t>(std::max(maxY, 0)),
+                                          static_cast<uint32_t>(std::max(maxX, 0)) + 1u);
+        setup.depthStart = depth.start;
+        setup.depthEnd = depth.end;
+    }
+    else
+    {
+        setup.depthStart = 0u;
+        setup.depthEnd = 0u;
+    }
+
+    bool selfSampling = false;
+    if (state.prim.tme)
+    {
+        TexelBounds bounds{0.0f, -1.0f, 0.0f, -1.0f};
+        const GSVertex *verts[3] = {&v0, &v1, &v2};
+        bool valid = true;
+        for (int i = 0; i < 3; ++i)
+        {
+            float u, v;
+            if (state.prim.fst)
+            {
+                u = static_cast<float>(verts[i]->u) / 16.0f;
+                v = static_cast<float>(verts[i]->v) / 16.0f;
+            }
+            else
+            {
+                if (!(verts[i]->q > 0.0f))
+                {
+                    valid = false;
+                    break;
+                }
+                u = verts[i]->s / verts[i]->q * static_cast<float>(state.textureWidth);
+                v = verts[i]->t / verts[i]->q * static_cast<float>(state.textureHeight);
+            }
+            bounds.u0 = i == 0 ? u : std::min(bounds.u0, u);
+            bounds.u1 = i == 0 ? u : std::max(bounds.u1, u);
+            bounds.v0 = i == 0 ? v : std::min(bounds.v0, v);
+            bounds.v1 = i == 0 ? v : std::max(bounds.v1, v);
+        }
+        if (!valid)
+            bounds = {-1.0f, 1.0e9f, -1.0f, 1.0e9f};
+        selfSampling = textureMayOverlapTargets(state, minY, maxY, bounds);
+        const VramSpan texture = textureSpan(state, bounds);
+        setup.textureStart = texture.start;
+        setup.textureEnd = texture.end;
+    }
+    setup.selfSampling = selfSampling;
+    setup.splittable = canSplitRows(state, selfSampling, minY, maxY);
+    return true;
+}
+
+void GSCpuBackend::DrawTriangle(const GSPrimitiveBatch &batch)
+{
+    TriangleSetup setup;
+    if (!SetupTriangle(batch, setup))
+        return;
+    const int64_t area = static_cast<int64_t>(setup.maxX - setup.minX + 1) * (setup.maxY - setup.minY + 1);
+    if (setup.selfSampling)
+        lane().linear.Suspend();
+    forEachRowBand(setup.minY, setup.maxY, area, setup.splittable, [&](int bandY0, int bandY1)
+    {
+        RasterTriangleRows(batch, setup, bandY0, bandY1);
+    });
+    if (setup.selfSampling)
+        lane().linear.Resume();
+}
+
+bool GSCpuBackend::TryDeferTriangle(const GSPrimitiveBatch &batch)
+{
+    constexpr size_t kMaxDeferred = 8192u;
+    const uint8_t type = batch.state.prim.type;
+    if (!m_deferTriangles || m_lanes.size() < 2u ||
+        (type != GS_PRIM_TRIANGLE && type != GS_PRIM_TRISTRIP && type != GS_PRIM_TRIFAN))
+        return false;
+
+    TriangleSetup setup;
+    if (!SetupTriangle(batch, setup))
+        return true;
+    if (setup.selfSampling || !setup.splittable)
+        return false;
+
+    const auto &ctx = batch.state.context;
+    const VramSpan target{setup.targetStart, setup.targetEnd};
+    const VramSpan depth{setup.depthStart, setup.depthEnd};
+    const bool hasDepth = setup.depthEnd != 0u;
+    if (!m_deferred.empty())
+    {
+        const auto &head = m_deferred.front().batch.state.context;
+        bool conflict = m_deferred.size() >= kMaxDeferred ||
+                        head.frame.fbp != ctx.frame.fbp || head.frame.fbw != ctx.frame.fbw ||
+                        head.frame.psm != ctx.frame.psm || head.zbuf.zbp != ctx.zbuf.zbp ||
+                        head.zbuf.psm != ctx.zbuf.psm;
+        if (!conflict && setup.hasTexture)
+        {
+            // Rows of the queue run out of order, so nothing queued may write
+            // what this triangle samples...
+            const VramSpan texture{setup.textureStart, setup.textureEnd};
+            const VramSpan queuedTarget{std::min(m_deferredTargetStart, target.start), std::max(m_deferredTargetEnd, target.end)};
+            conflict = spansOverlap(texture, queuedTarget);
+            if (!conflict && (hasDepth || m_deferredDepthEnd != 0u))
+            {
+                const uint64_t depthStart = m_deferredDepthEnd == 0u ? depth.start
+                                            : !hasDepth            ? m_deferredDepthStart
+                                                                   : std::min(m_deferredDepthStart, depth.start);
+                const uint64_t depthEnd = std::max(m_deferredDepthEnd, depth.end);
+                conflict = spansOverlap(texture, VramSpan{depthStart, depthEnd});
+            }
+        }
+        // ...and this triangle may not write what anything queued samples.
+        for (size_t i = 0; !conflict && i < m_deferredTextures.size(); ++i)
+        {
+            const VramSpan texture{m_deferredTextures[i].first, m_deferredTextures[i].second};
+            conflict = spansOverlap(texture, target) || (hasDepth && spansOverlap(texture, depth));
+        }
+        if (conflict)
+            FlushDeferredUnlocked();
+    }
+
+    if (m_deferred.empty())
+    {
+        m_deferredTargetStart = target.start;
+        m_deferredTargetEnd = target.end;
+        m_deferredDepthStart = depth.start;
+        m_deferredDepthEnd = depth.end;
+        m_deferredMinY = setup.minY;
+        m_deferredMaxY = setup.maxY;
+        m_deferredArea = 0;
+    }
+    else
+    {
+        m_deferredTargetStart = std::min(m_deferredTargetStart, target.start);
+        m_deferredTargetEnd = std::max(m_deferredTargetEnd, target.end);
+        if (hasDepth)
+        {
+            m_deferredDepthStart = m_deferredDepthEnd == 0u ? depth.start : std::min(m_deferredDepthStart, depth.start);
+            m_deferredDepthEnd = std::max(m_deferredDepthEnd, depth.end);
+        }
+        m_deferredMinY = std::min(m_deferredMinY, setup.minY);
+        m_deferredMaxY = std::max(m_deferredMaxY, setup.maxY);
+    }
+    m_deferredArea += static_cast<int64_t>(setup.maxX - setup.minX + 1) * (setup.maxY - setup.minY + 1);
+    if (setup.hasTexture)
+    {
+        bool known = false;
+        for (const auto &texture : m_deferredTextures)
+            known = known || (texture.first <= setup.textureStart && setup.textureEnd <= texture.second);
+        if (!known)
+            m_deferredTextures.emplace_back(setup.textureStart, setup.textureEnd);
+    }
+
+    InvalidateDrawTargets(batch.state);
+    m_deferred.push_back({batch, setup});
+    return true;
+}
+
+void GSCpuBackend::FlushDeferredUnlocked()
+{
+    if (m_deferred.empty())
+        return;
+    forEachLane([](RasterLane &entry) { entry.linear.BeginDraw(); });
+    forEachRowBand(m_deferredMinY, m_deferredMaxY, m_deferredArea, true, [&](int bandY0, int bandY1)
+    {
+        for (const DeferredTriangle &triangle : m_deferred)
+        {
+            if (triangle.setup.maxY < bandY0 || triangle.setup.minY > bandY1)
+                continue;
+            RasterTriangleRows(triangle.batch, triangle.setup, bandY0, bandY1);
+        }
+    });
+    m_deferred.clear();
+    m_deferredTextures.clear();
+}
+
+void GSCpuBackend::RasterTriangleRows(const GSPrimitiveBatch &batch, const TriangleSetup &setup, int rowY0, int rowY1)
+{
+    const GSDrawState &state = batch.state;
+    const GSVertex &v0 = batch.vertices[0];
+    const GSVertex &v1 = batch.vertices[1];
+    const GSVertex &v2 = batch.vertices[2];
+    const auto &ctx = state.context;
+    const float fx0 = setup.fx[0], fx1 = setup.fx[1], fx2 = setup.fx[2];
+    const float fy0 = setup.fy[0], fy1 = setup.fy[1], fy2 = setup.fy[2];
+    const int minX = setup.minX;
+    const int maxX = setup.maxX;
+    const float winding = setup.winding;
+    const float invAbsDenom = setup.invAbsDenom;
     constexpr float kEdgeEpsilon = 1.0e-4f;
 
-    for (int y = minY; y <= maxY; ++y)
+    const bool directWrite = directTriangleWrite(state) && minX >= 0 && setup.minY >= 0;
+    const u32 directFbp = GSInternal::framePageBaseToBlock(ctx.frame.fbp);
+    const u32 directFbw = std::max<u32>(ctx.frame.fbw, 1u);
+    const u32 directFpsm = ctx.frame.psm;
+    const u32 directZbp = GSInternal::framePageBaseToBlock(ctx.zbuf.zbp);
+    const u32 directZpsm = ctx.zbuf.psm;
+    const uint32_t directZtest = (ctx.test >> 17) & 0x3u;
+    const bool directWriteZ = !ctx.zbuf.zmask;
+    const bool directFba = (ctx.fba & 0x1ull) != 0ull && ctx.frame.psm != GS_PSM_CT24;
+
+    // Each barycentric weight is linear in px along a row, so the covered
+    // span can be solved per row. Two pixels of slack absorb float error;
+    // the per-pixel test below still decides coverage.
+    const double k = static_cast<double>(winding) * static_cast<double>(invAbsDenom);
+    const double a0 = static_cast<double>(fy1 - fy2) * k;
+    const double a1 = static_cast<double>(fy2 - fy0) * k;
+    const double a2 = -a0 - a1;
+
+    const int y0 = std::max(rowY0, setup.minY);
+    const int y1 = std::min(rowY1, setup.maxY);
+    for (int y = y0; y <= y1; ++y)
     {
         float py = static_cast<float>(y) + 0.5f;
-        for (int x = minX; x <= maxX; ++x)
+        const double dpy = static_cast<double>(py) - static_cast<double>(fy2);
+        const double c0 = (static_cast<double>(fy1 - fy2) * -static_cast<double>(fx2) + static_cast<double>(fx2 - fx1) * dpy) * k;
+        const double c1 = (static_cast<double>(fy2 - fy0) * -static_cast<double>(fx2) + static_cast<double>(fx0 - fx2) * dpy) * k;
+        const double c2 = 1.0 - c0 - c1;
+        double lo = static_cast<double>(minX) - 1.0;
+        double hi = static_cast<double>(maxX) + 1.0;
+        bool empty = false;
+        auto clip = [&](double a, double c)
+        {
+            if (std::fabs(a) < 1.0e-9)
+            {
+                empty = empty || c < -1.0e-3;
+                return;
+            }
+            const double edge = (-static_cast<double>(kEdgeEpsilon) - c) / a;
+            if (a > 0.0)
+                lo = std::max(lo, edge);
+            else
+                hi = std::min(hi, edge);
+        };
+        clip(a0, c0);
+        clip(a1, c1);
+        clip(a2, c2);
+        if (empty || lo > hi + 4.0)
+            continue;
+        const int spanX0 = std::max(minX, static_cast<int>(std::ceil(lo - 0.5)) - 2);
+        const int spanX1 = std::min(maxX, static_cast<int>(std::floor(hi - 0.5)) + 2);
+        for (int x = spanX0; x <= spanX1; ++x)
         {
             float px = static_cast<float>(x) + 0.5f;
 
@@ -1387,8 +2634,28 @@ void GSCpuBackend::DrawTriangle(const GSPrimitiveBatch &batch)
                 a = color.a;
             }
 
-            const uint8_t fog = clampU8(static_cast<int>(v0.fog * w0 + v1.fog * w1 + v2.fog * w2));
-            WritePixel(state, x, y, static_cast<u32>(z + 0.5), r, g, b, a, fog);
+            if (directWrite)
+            {
+                const uint32_t depth = static_cast<uint32_t>(z + 0.5);
+                if (directZtest == 0u)
+                    continue;
+                if (directZtest >= 2u)
+                {
+                    const uint32_t storedZ = ReadVramUnlocked(directZpsm, directZbp, directFbw, static_cast<uint32_t>(x), static_cast<uint32_t>(y));
+                    if (directZtest == 2u ? depth < storedZ : depth <= storedZ)
+                        continue;
+                }
+                if (directFba)
+                    a = static_cast<uint8_t>(a | 0x80u);
+                WriteVramDrawUnlocked(directFpsm, directFbp, directFbw, static_cast<uint32_t>(x), static_cast<uint32_t>(y), pack32(r, g, b, a));
+                if (directWriteZ)
+                    WriteVramDrawUnlocked(directZpsm, directZbp, directFbw, static_cast<uint32_t>(x), static_cast<uint32_t>(y), depth);
+            }
+            else
+            {
+                const uint8_t fog = clampU8(static_cast<int>(v0.fog * w0 + v1.fog * w1 + v2.fog * w2));
+                WritePixel(state, x, y, static_cast<u32>(z + 0.5), r, g, b, a, fog);
+            }
         }
     }
 }
@@ -1463,6 +2730,15 @@ void GSCpuBackend::DrawLine(const GSPrimitiveBatch &batch)
 void GSCpuBackend::BeginTransfer(const GSTransferCommand &command)
 {
     std::lock_guard<std::mutex> lock(m_mutex);
+    FlushDeferredUnlocked();
+    forEachLane([](RasterLane &entry) { entry.linear.DropAll(); });
+    if (command.direction != 0u)
+        SyncGpu();
+    const uint32_t pixels = static_cast<uint32_t>(command.trxreg.rrw) * static_cast<uint32_t>(command.trxreg.rrh);
+    const uint32_t bpp = std::max(4u, GSInternal::bitsPerPixel(command.bitbltbuf.dpsm));
+    const uint32_t span = static_cast<uint32_t>(std::min<uint64_t>((static_cast<uint64_t>(pixels) * bpp) / 8u / 256u + 64u, 8192u));
+    if (command.direction != 1u)
+        NoteGpuWrite(command.bitbltbuf.dbp & ~31u, (command.bitbltbuf.dbp & ~31u) + span);
     m_transfer = command;
     m_transferState.x = command.trxpos.dsax;
     m_transferState.y = command.trxpos.dsay;
@@ -1480,33 +2756,65 @@ void GSCpuBackend::BeginTransfer(const GSTransferCommand &command)
 void GSCpuBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes)
 {
     std::lock_guard<std::mutex> lock(m_mutex);
+    FlushDeferredUnlocked();
     if (!data || sizeBytes == 0u || !m_vram || m_transferState.direction != 0u)
         return;
     if (m_transfer.trxreg.rrw == 0u || m_transfer.trxreg.rrh == 0u || m_transferState.totalPixels == 0u)
         return;
 
     const uint32_t dbp = m_transfer.bitbltbuf.dbp;
+    const uint32_t uploadBlocks = std::max(32u, (sizeBytes + 255u) / 256u + 32u);
+    NoteGpuWrite(dbp & ~31u, (dbp & ~31u) + uploadBlocks);
     const uint32_t dbw = std::max<uint32_t>(m_transfer.bitbltbuf.dbw, 1u);
     const uint8_t dpsm = m_transfer.bitbltbuf.dpsm;
     const uint32_t rrw = m_transfer.trxreg.rrw;
     const uint32_t dsax = m_transfer.trxpos.dsax;
     uint32_t offset = 0u;
 
-    auto advancePixel = [&](uint32_t count)
+    // One notice per page is enough for the texture caches: every pixel of a
+    // page reports the same physical pages.
+    const auto writePixel = m_writeVramFuncs[dpsm & 0x3Fu];
+    uint32_t pageW = 0u;
+    uint32_t pageH = 0u;
+    const bool hasPages = swizzlePageExtent(dpsm, pageW, pageH);
+    const int shiftX = hasPages ? std::countr_zero(pageW) : 0;
+    const int shiftY = hasPages ? std::countr_zero(pageH) : 0;
+    uint64_t notedPage = ~0ull;
+    const auto put = [&](uint32_t x, uint32_t y, uint32_t value)
     {
-        const uint32_t totalPixels = m_transferState.totalPixels;
-        m_transferState.copiedPixels =
-            std::min<uint32_t>(totalPixels, m_transferState.copiedPixels + count);
-
-        if (m_transferState.copiedPixels >= totalPixels)
+        writePixel(m_vram, dbp, dbw, x, y, value);
+        const uint64_t page = hasPages ? (static_cast<uint64_t>(y >> shiftY) << 32) | (x >> shiftX) : 0u;
+        if (page == notedPage)
+            return;
+        notedPage = page;
+        uint16_t physA = 0u;
+        uint16_t physB = 0u;
+        const bool paged = physicalPages(dpsm, dbp, dbw, x, y, physA, physB);
+        forEachLane([&](RasterLane &entry)
         {
+            if (paged)
+                entry.linear.NoteWrite(physA, physB);
+            else
+                entry.linear.DropAll();
+        });
+    };
+
+    const uint32_t rowEnd = dsax + rrw;
+    // One pixel on; the position is a row / column pair, so no division.
+    const auto nextPixel = [&]()
+    {
+        if (++m_transferState.copiedPixels >= m_transferState.totalPixels)
+        {
+            m_transferState.copiedPixels = m_transferState.totalPixels;
             m_transferState.direction = 3u;
             m_transferState.totalPixels = 0u;
             return;
         }
-
-        m_transferState.x = dsax + (m_transferState.copiedPixels % rrw);
-        m_transferState.y = m_transfer.trxpos.dsay + (m_transferState.copiedPixels / rrw);
+        if (++m_transferState.x >= rowEnd)
+        {
+            m_transferState.x = dsax;
+            ++m_transferState.y;
+        }
     };
 
     while (offset < sizeBytes && m_transferState.direction == 0u)
@@ -1520,9 +2828,9 @@ void GSCpuBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes)
                 return;
             uint32_t value = 0u;
             std::memcpy(&value, data + offset, sizeof(value));
-            WriteVramUnlocked(dpsm, dbp, dbw, m_transferState.x, m_transferState.y, value);
+            put(m_transferState.x, m_transferState.y, value);
             offset += 4u;
-            advancePixel(1u);
+            nextPixel();
             break;
         }
         case GS_PSM_CT24:
@@ -1533,9 +2841,9 @@ void GSCpuBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes)
             const uint32_t value = static_cast<uint32_t>(data[offset]) |
                                    (static_cast<uint32_t>(data[offset + 1u]) << 8u) |
                                    (static_cast<uint32_t>(data[offset + 2u]) << 16u);
-            WriteVramUnlocked(dpsm, dbp, dbw, m_transferState.x, m_transferState.y, value);
+            put(m_transferState.x, m_transferState.y, value);
             offset += 3u;
-            advancePixel(1u);
+            nextPixel();
             break;
         }
         case GS_PSM_CT16:
@@ -1547,35 +2855,28 @@ void GSCpuBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes)
                 return;
             uint16_t value = 0u;
             std::memcpy(&value, data + offset, sizeof(value));
-            WriteVramUnlocked(dpsm, dbp, dbw, m_transferState.x, m_transferState.y, value);
+            put(m_transferState.x, m_transferState.y, value);
             offset += 2u;
-            advancePixel(1u);
+            nextPixel();
             break;
         }
         case GS_PSM_T8:
         case GS_PSM_T8H:
-            WriteVramUnlocked(dpsm, dbp, dbw, m_transferState.x, m_transferState.y, data[offset++]);
-            advancePixel(1u);
+            put(m_transferState.x, m_transferState.y, data[offset++]);
+            nextPixel();
             break;
         case GS_PSM_T4:
         case GS_PSM_T4HL:
         case GS_PSM_T4HH:
         {
             const uint8_t packed = data[offset++];
-            const uint32_t firstPixel = m_transferState.copiedPixels;
-            WriteVramUnlocked(dpsm, dbp, dbw,
-                              dsax + (firstPixel % rrw),
-                              m_transfer.trxpos.dsay + (firstPixel / rrw),
-                              packed & 0x0Fu);
-            if (firstPixel + 1u < m_transferState.totalPixels)
+            put(m_transferState.x, m_transferState.y, packed & 0x0Fu);
+            nextPixel();
+            if (m_transferState.direction == 0u)
             {
-                const uint32_t secondPixel = firstPixel + 1u;
-                WriteVramUnlocked(dpsm, dbp, dbw,
-                                  dsax + (secondPixel % rrw),
-                                  m_transfer.trxpos.dsay + (secondPixel / rrw),
-                                  (packed >> 4u) & 0x0Fu);
+                put(m_transferState.x, m_transferState.y, (packed >> 4u) & 0x0Fu);
+                nextPixel();
             }
-            advancePixel(std::min<uint32_t>(2u, m_transferState.totalPixels - firstPixel));
             break;
         }
         default:
@@ -1709,6 +3010,16 @@ uint32_t GSCpuBackend::ConsumeLocalToHostBytes(uint8_t *dst, uint32_t maxBytes)
 bool GSCpuBackend::ClearFramebuffer(const GSContext &context, uint32_t rgba)
 {
     std::lock_guard<std::mutex> lock(m_mutex);
+    FlushDeferredUnlocked();
+    if (!m_gpuTried)
+    {
+        m_gpuTried = true;
+        m_gpu = GsGpuRaster::Create();
+    }
+    if (m_gpu && m_gpu->Clear(context, rgba, GpuOps()))
+        return true;
+    ReleaseGpuTargets();
+    forEachLane([](RasterLane &entry) { entry.linear.DropAll(); });
     if (!m_vram || context.frame.fbw == 0u)
         return false;
 
@@ -1871,6 +3182,19 @@ PresentationFrame GSCpuBackend::PresentFromLocalMemory(const GSPresentationReque
     uint32_t width1 = 0u, height1 = 0u, width2 = 0u, height2 = 0u;
     decodeDisplaySize(request.display1, width1, height1);
     decodeDisplaySize(request.display2, width2, height2);
+    // DISPLAY can ask for 640 pixels while DISPFB.FBW only covers 512. Reading
+    // past the buffer walks into the next GS page and shows up as a tiled strip.
+    auto clampToBufferWidth = [](uint32_t width, const GSFrameReg &frame, const GSDisplayReadOrigin &origin)
+    {
+        if (frame.fbw == 0u)
+            return width;
+        const uint32_t bufferWidth = frame.fbw * 64u;
+        if (origin.x >= bufferWidth)
+            return 0u;
+        return std::min(width, bufferWidth - origin.x);
+    };
+    width1 = clampToBufferWidth(width1, displayFrame1, origin1);
+    width2 = clampToBufferWidth(width2, displayFrame2, origin2);
     const bool valid1 = pmode.enableCrt1 && hasDisplaySetup(request.display1, displayFrame1);
     const bool valid2 = pmode.enableCrt2 && hasDisplaySetup(request.display2, displayFrame2);
     if (!valid1 && !valid2)
@@ -1878,7 +3202,7 @@ PresentationFrame GSCpuBackend::PresentFromLocalMemory(const GSPresentationReque
 
     auto copySource = [&](const GSFrameReg &displayFrame,
                           const GSDisplayReadOrigin &origin,
-                          uint32_t width,
+                          uint32_t &width,
                           uint32_t height,
                           bool allowPreferred,
                           bool preserveAlpha,
@@ -1889,6 +3213,9 @@ PresentationFrame GSCpuBackend::PresentFromLocalMemory(const GSPresentationReque
         selected = displayFrame;
         pixels.clear();
         usedPreferred = false;
+        if (allowPreferred && request.hasPreferredSource && request.preferredDestFbp == displayFrame.fbp &&
+            request.preferredSource.fbw != 0u)
+            width = std::min(width, request.preferredSource.fbw * 64u);
         if (allowPreferred && request.hasPreferredSource && request.preferredDestFbp == displayFrame.fbp &&
             (request.preferredSource.fbw != 0u || request.preferredSource.fbp != displayFrame.fbp) &&
             CopyFrameToHostRgba(request.preferredSource, width, height, pixels, preserveAlpha, true, false, 0u, 0u))

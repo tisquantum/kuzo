@@ -51,13 +51,6 @@ namespace ps2_stubs
             clear.testb = {restoreTest, testReg};
         }
 
-        bool hasSeededGsClearPacket(const GsClearMem &clear)
-        {
-            return clear.rgbaq.reg == GS_REG_RGBAQ &&
-                   clear.xyz2a.reg == GS_REG_XYZ2 &&
-                   clear.xyz2b.reg == GS_REG_XYZ2;
-        }
-
         struct GsTrailingArgs2
         {
             uint32_t arg0 = 0u;
@@ -105,21 +98,6 @@ namespace ps2_stubs
             }
 
             return {stack0, stack1, stack2};
-        }
-
-        void applyGsClearPacket(PS2Runtime *runtime, const GsClearMem &clear)
-        {
-            if (!runtime->syncCoreSubsystems() || !hasSeededGsClearPacket(clear))
-            {
-                return;
-            }
-
-            runtime->gs().writeRegister(static_cast<uint8_t>(clear.testa.reg & 0xFFu), clear.testa.value);
-            runtime->gs().writeRegister(static_cast<uint8_t>(clear.prim.reg & 0xFFu), clear.prim.value);
-            runtime->gs().writeRegister(static_cast<uint8_t>(clear.rgbaq.reg & 0xFFu), clear.rgbaq.value);
-            runtime->gs().writeRegister(static_cast<uint8_t>(clear.xyz2a.reg & 0xFFu), clear.xyz2a.value);
-            runtime->gs().writeRegister(static_cast<uint8_t>(clear.xyz2b.reg & 0xFFu), clear.xyz2b.value);
-            runtime->gs().writeRegister(static_cast<uint8_t>(clear.testb.reg & 0xFFu), clear.testb.value);
         }
 
         void refreshPacketBuilderPendingCount(uint8_t *rdram, PS2Runtime *runtime, uint32_t stateAddr);
@@ -743,6 +721,7 @@ namespace ps2_stubs
         mem.writeIORegister(GIF_CHANNEL + 0x20u, 5u);
         mem.writeIORegister(GIF_CHANNEL + 0x00u, CHCR_STR_MODE0);
         mem.processPendingTransfers();
+        mem.drainTransfers();
 
         ps2TraceGuestRangeWrite(rdram, dstAddr, totalImageBytes, "sceGsExecStoreImage", ctx);
         runtime->gs().consumeLocalToHostBytes(dst, totalImageBytes);
@@ -772,15 +751,8 @@ namespace ps2_stubs
 
     void sceGsPutDrawEnv(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        uint32_t envAddr = getRegU32(ctx, 4);
-        GsRegPairMem pairs[8]{};
-        if (!readGsRegPairs(rdram, envAddr, pairs, 8u))
-        {
-            setReturnS32(ctx, -1);
-            return;
-        }
-        applyGsRegPairs(runtime, pairs, 8u);
-        setReturnS32(ctx, 0);
+        const uint32_t giftagAddr = getRegU32(ctx, 4);
+        setReturnS32(ctx, sendGsDrawEnvPacket(rdram, runtime, giftagAddr) ? 0 : -1);
     }
 
     void sceGsResetGraph(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
@@ -860,10 +832,35 @@ namespace ps2_stubs
 
     void sceGsSetDefClear(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        (void)rdram;
-        (void)ctx;
         (void)runtime;
-        setReturnS32(ctx, 0);
+        // sceGsSetDefClear(cp, ztest, x, y, w, h, r, g, b, a, z): b, a and z are the
+        // ninth and later args, passed in 8-byte stack slots.
+        const uint32_t clearAddr = getRegU32(ctx, 4);
+        const uint32_t ztest = getRegU32(ctx, 5);
+        const int32_t x = static_cast<int16_t>(getRegU32(ctx, 6) & 0xFFFFu);
+        const int32_t y = static_cast<int16_t>(getRegU32(ctx, 7) & 0xFFFFu);
+        const int32_t w = static_cast<int16_t>(getRegU32(ctx, 8) & 0xFFFFu);
+        const int32_t h = static_cast<int16_t>(getRegU32(ctx, 9) & 0xFFFFu);
+        const uint32_t r = getRegU32(ctx, 10) & 0xFFu;
+        const uint32_t g = getRegU32(ctx, 11) & 0xFFu;
+        const uint32_t b = readStackU32(rdram, ctx, 0u) & 0xFFu;
+        const uint32_t a = readStackU32(rdram, ctx, 8u) & 0xFFu;
+        const uint32_t z = readStackU32(rdram, ctx, 16u);
+
+        GsClearMem clear{};
+        clear.testa = {makeTest(0u), GS_REG_TEST_1};
+        clear.prim = {makeClearPrim(false), GS_REG_PRIM};
+        clear.rgbaq = {makeClearRgbaq(r | (g << 8) | (b << 16) | (a << 24)), GS_REG_RGBAQ};
+        clear.xyz2a = {makeClearXyz(x, y) | (static_cast<uint64_t>(z) << 32), GS_REG_XYZ2};
+        clear.xyz2b = {makeClearXyz(x + w, y + h) | (static_cast<uint64_t>(z) << 32), GS_REG_XYZ2};
+        clear.testb = {makeTest(ztest), GS_REG_TEST_1};
+
+        uint8_t *const ptr = getMemPtr(rdram, clearAddr);
+        if (ptr)
+        {
+            std::memcpy(ptr, &clear, sizeof(clear));
+        }
+        setReturnS32(ctx, static_cast<int32_t>(sizeof(clear) / sizeof(GsRegPairMem)));
     }
 
     void sceGsSetDefDBuffDc(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
@@ -946,7 +943,6 @@ namespace ps2_stubs
         const uint32_t ztest = readStackU32(rdram, ctx, 16);
         const uint32_t zpsm = readStackU32(rdram, ctx, 20);
         const uint32_t clear = readStackU32(rdram, ctx, 24);
-        (void)clear;
 
         if (w == 0u)
         {
@@ -983,10 +979,16 @@ namespace ps2_stubs
         db.disp[0].bgcolor = 0u;
         db.disp[1] = db.disp[0];
 
-        db.giftag0 = {makeGiftagAplusD(14u), 0x0E0E0E0E0E0E0E0EULL};
+        const bool seedClear = clear != 0u;
+        db.giftag0 = {makeGiftagAplusD(seedClear ? 14u : 8u), 0xEULL};
         seedGsDrawEnv1(db.draw0, drawWidth, drawHeight, 0u, fbw, psm, zbufAddr, zpsm, ztest, false);
         db.giftag1 = db.giftag0;
         seedGsDrawEnv1(db.draw1, drawWidth, drawHeight, 0u, fbw, psm, zbufAddr, zpsm, ztest, false);
+        if (seedClear)
+        {
+            seedGsClearPacket(db.clear0, drawWidth, drawHeight, 0u, ztest, false);
+            seedGsClearPacket(db.clear1, drawWidth, drawHeight, 0u, ztest, false);
+        }
 
         if (!writeGsDBuff(rdram, envAddr, db))
         {
@@ -1160,28 +1162,9 @@ namespace ps2_stubs
             });
             ++s_swapDbuffLogCount;
         }
-        if (which == 0u)
-        {
-            applyGsRegPairs(runtime, reinterpret_cast<const GsRegPairMem *>(&db.draw01), 8u);
-            applyGsRegPairs(runtime, reinterpret_cast<const GsRegPairMem *>(&db.draw02), 8u);
-            if (hasSeededGsClearPacket(db.clear0))
-            {
-                const uint32_t clearContext = static_cast<uint32_t>((db.clear0.prim.value >> 9) & 0x1u);
-                runtime->gs().clearFramebufferContext(clearContext, static_cast<uint32_t>(db.clear0.rgbaq.value));
-            }
-            applyGsClearPacket(runtime, db.clear0);
-        }
-        else
-        {
-            applyGsRegPairs(runtime, reinterpret_cast<const GsRegPairMem *>(&db.draw11), 8u);
-            applyGsRegPairs(runtime, reinterpret_cast<const GsRegPairMem *>(&db.draw12), 8u);
-            if (hasSeededGsClearPacket(db.clear1))
-            {
-                const uint32_t clearContext = static_cast<uint32_t>((db.clear1.prim.value >> 9) & 0x1u);
-                runtime->gs().clearFramebufferContext(clearContext, static_cast<uint32_t>(db.clear1.rgbaq.value));
-            }
-            applyGsClearPacket(runtime, db.clear1);
-        }
+        sendGsDrawEnvPacket(rdram, runtime,
+                            envAddr + static_cast<uint32_t>(which == 0u ? offsetof(GsDBuffDcMem, giftag0)
+                                                                        : offsetof(GsDBuffDcMem, giftag1)));
 
         setReturnS32(ctx, static_cast<int32_t>(which ^ 1u));
     }
@@ -1199,14 +1182,9 @@ namespace ps2_stubs
         }
 
         applyGsDispEnv(runtime, db.disp[which]);
-        if (which == 0u)
-        {
-            applyGsRegPairs(runtime, reinterpret_cast<const GsRegPairMem *>(&db.draw0), 8u);
-        }
-        else
-        {
-            applyGsRegPairs(runtime, reinterpret_cast<const GsRegPairMem *>(&db.draw1), 8u);
-        }
+        sendGsDrawEnvPacket(rdram, runtime,
+                            envAddr + static_cast<uint32_t>(which == 0u ? offsetof(GsDBuffMem, giftag0)
+                                                                        : offsetof(GsDBuffMem, giftag1)));
 
         setReturnS32(ctx, static_cast<int32_t>(which ^ 1u));
     }

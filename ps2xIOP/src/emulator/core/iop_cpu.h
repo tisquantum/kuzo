@@ -23,6 +23,11 @@ namespace ps2x::iop::detail
         bool stopped = false;
         bool yielded = false;
         bool exception = false;
+        // Set when a blocking syscall has no kernel thread to park. The guest
+        // call keeps its CPU and lets other threads run before retrying.
+        bool offThreadWait = false;
+        bool blockRetry = false;
+        uint64_t offThreadDelay = 0;
     };
 
     class IopCpuCore

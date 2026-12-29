@@ -160,6 +160,17 @@ void register_ps2_float_semantics_tests()
             t.Equals(bitsOf(FPU_DIV_S(6.0f, 3.0f)), bitsOf(2.0f), "ordinary division should be unchanged");
         });
 
+        tc.Run("FPU CVT.W.S truncates toward zero and saturates", [](TestCase &t)
+        {
+            t.Equals(FPU_CVT_W_S(2.75f), 2, "2.75 should truncate to 2, not round to 3");
+            t.Equals(FPU_CVT_W_S(-2.75f), -2, "-2.75 should truncate toward zero to -2");
+            t.Equals(FPU_CVT_W_S(0.5f), 0, "0.5 should truncate to 0");
+            t.Equals(FPU_CVT_W_S(2147483648.0f), INT32_MAX, "2^31 should saturate to INT32_MAX");
+            t.Equals(FPU_CVT_W_S(floatOf(kPlusMax)), INT32_MAX, "+max should saturate to INT32_MAX");
+            t.Equals(FPU_CVT_W_S(floatOf(kMinusMax)), INT32_MIN, "-max should saturate to INT32_MIN");
+            t.Equals(FPU_CVT_W_S(-2147483648.0f), INT32_MIN, "-2^31 should give INT32_MIN");
+        });
+
         tc.Run("FPU RSQRT.S computes fs / sqrt(|ft|) and takes the sign of fs alone on a zero ft", [](TestCase &t)
         {
             t.Equals(bitsOf(FPU_RSQRT_S(4.0f, 16.0f)), bitsOf(1.0f), "4 / sqrt(16) should be 1");
@@ -176,6 +187,28 @@ void register_ps2_float_semantics_tests()
             t.Equals(bitsOf(FPU_SQRT_S(16.0f)), bitsOf(4.0f), "sqrt(16) should be 4");
             t.Equals(bitsOf(FPU_SQRT_S(-16.0f)), bitsOf(4.0f), "sqrt(-16) should be 4");
             t.Equals(bitsOf(FPU_SQRT_S(-0.0f)), bitsOf(0.0f), "sqrt(-0) should be +0");
+        });
+
+        tc.Run("VU0 CLIP sets +axis in the even bit and judges against |w|", [](TestCase &t)
+        {
+            // _mm_set_ps lists lanes w, z, y, x
+            const __m128 inside = _mm_set_ps(2.0f, 1.5f, -1.5f, 0.0f);
+            t.Equals(ps2_vclip_flags(inside, inside), 0u, "points within +-w should set no flags");
+
+            const __m128 pos = _mm_set_ps(1.0f, 3.0f, 2.0f, 5.0f);
+            t.Equals(ps2_vclip_flags(pos, pos), 0x15u, "x, y and z above +w should set +x, +y and +z (bits 0, 2, 4)");
+
+            const __m128 neg = _mm_set_ps(1.0f, -3.0f, -2.0f, -5.0f);
+            t.Equals(ps2_vclip_flags(neg, neg), 0x2Au, "x, y and z below -w should set -x, -y and -z (bits 1, 3, 5)");
+
+            const __m128 behind = _mm_set_ps(-4.0f, -1.0f, 1.0f, 0.5f);
+            t.Equals(ps2_vclip_flags(behind, behind), 0u, "a negative w should be judged by its magnitude");
+
+            const __m128 behindOut = _mm_set_ps(-4.0f, 0.0f, 0.0f, -6.0f);
+            t.Equals(ps2_vclip_flags(behindOut, behindOut), 0x02u, "x below -|w| should set only -x");
+
+            const __m128 edge = _mm_set_ps(2.0f, -2.0f, 2.0f, 0.0f);
+            t.Equals(ps2_vclip_flags(edge, edge), 0u, "values equal to +-|w| should be inside");
         });
 
         tc.Run("VU vector ADD/SUB/MUL follow the same rules in every lane", [](TestCase &t)

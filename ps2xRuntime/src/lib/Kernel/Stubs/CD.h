@@ -40,6 +40,8 @@ namespace ps2_stubs
     };
 
     CdDebugSnapshot getCdDebugSnapshot();
+    // Reads sectors from files already given pseudo LBNs by sceCdSearchFile; false otherwise.
+    bool readPseudoCdSectors(uint32_t lbn, uint32_t sectors, uint8_t *dst);
     void sceCdRead(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
     void sceCdSync(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
     void sceCdGetError(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);

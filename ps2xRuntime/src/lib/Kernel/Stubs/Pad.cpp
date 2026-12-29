@@ -1,5 +1,6 @@
 #include "Common.h"
 #include "Pad.h"
+#include "runtime/ps2_input.h"
 
 namespace ps2_stubs
 {
@@ -692,10 +693,14 @@ namespace ps2_stubs
         setReturnS32(ctx, 1);
     }
 
+    // The game maps byte 0 to the small motor (on/off) and byte 1 to the
+    // large one (scePadSetActAlign with 0, 1).
     void scePadSetActDirect(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        (void)rdram;
         (void)runtime;
+        const uint8_t *act = getMemPtr(rdram, getRegU32(ctx, 6));
+        if (act && getRegU32(ctx, 4) == 0u)
+            ps2x::input::setRumble(act[0] != 0u, act[1]);
         setReturnS32(ctx, 1);
     }
 

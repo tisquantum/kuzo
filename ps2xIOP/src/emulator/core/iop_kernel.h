@@ -5,6 +5,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <string>
+#include <vector>
 
 namespace ps2x::iop::detail
 {
@@ -60,6 +62,11 @@ namespace ps2x::iop::detail
         void sleepCurrent(IopCpuState &cpu);
         void delayCurrentUntil(uint64_t wakeCycle, IopCpuState &cpu);
 
+        // Park the running thread pointer around a nested schedule. The thread
+        // stays in whatever state it had; only the "current" pointer moves.
+        [[nodiscard]] int suspendCurrent() noexcept;
+        void resumeCurrent(int threadId) noexcept;
+
         [[nodiscard]] IopThread *beginNextReady(uint64_t currentCycle);
         [[nodiscard]] uint64_t nextWakeCycle(uint64_t fallback) const;
         void endTimeslice(IopThread &thread, uint32_t returnSentinel);
@@ -67,6 +74,7 @@ namespace ps2x::iop::detail
         void terminateThreadsInRange(uint32_t base, uint32_t size);
 
         [[nodiscard]] size_t threadCount() const noexcept { return m_threads.size(); }
+        void collectDebugLines(std::vector<std::string> &lines) const;
 
     private:
         struct Semaphore

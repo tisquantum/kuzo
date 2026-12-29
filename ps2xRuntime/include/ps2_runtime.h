@@ -200,6 +200,15 @@ inline uint32_t getRegU32(const R5900Context *ctx, int reg)
     return static_cast<uint32_t>(_mm_extract_epi32(ctx->r[reg], 0));
 }
 
+inline uint64_t getRegU64(const R5900Context *ctx, int reg)
+{
+    if (reg <= 0 || reg > 31)
+        return 0;
+    const uint64_t lo = static_cast<uint32_t>(_mm_extract_epi32(ctx->r[reg], 0));
+    const uint64_t hi = static_cast<uint32_t>(_mm_extract_epi32(ctx->r[reg], 1));
+    return lo | (hi << 32);
+}
+
 inline void setReturnU32(R5900Context *ctx, uint32_t value)
 {
     // R5900 sign-extends 32-bit results into 64-bit GPR, even for unsigned values.
@@ -361,7 +370,7 @@ public:
 
     void SignalException(R5900Context *ctx, PS2Exception exception);
 
-    void executeVU0Microprogram(uint8_t *rdram, R5900Context *ctx, uint32_t address);
+    void executeVU0Microprogram(uint8_t *rdram, R5900Context *ctx, uint32_t address, uint32_t maxCycles = 4096);
     void vu0StartMicroProgram(uint8_t *rdram, R5900Context *ctx, uint32_t address);
 
 public:
@@ -384,6 +393,8 @@ public:
     uint32_t guestHeapEnd() const;
     uint32_t guestHeapLimit() const;
     uint32_t reserveAsyncCallbackStack(uint32_t size, uint32_t alignment = 16u);
+    void releaseAsyncCallbackStack(uint32_t stackTop);
+    void resetAsyncCallbackStacks();
 
     void drainCompletedDmacHandlers(uint8_t *rdram);
 
@@ -513,8 +524,13 @@ private:
     uint32_t m_guestHeapLimit = PS2_RAM_SIZE;
     uint32_t m_guestHeapSuggestedBase = 0x00100000u;
     bool m_guestHeapConfigured = false;
-    uint32_t m_asyncCallbackStackFloor = 0x01F00000u;
-    uint32_t m_asyncCallbackStackTop = PS2_RAM_SIZE;
+    uint32_t m_asyncCallbackStackFloor = 0x00030000u;
+    uint32_t m_asyncCallbackStackTop = 0x00080000u;
+    // Returned stack pointers waiting to be reused. Completed callbacks give
+    // their stack back, so the arena bounds concurrent callbacks rather than
+    // every thread that has ever taken one.
+    std::vector<std::pair<uint32_t, uint32_t>> m_asyncCallbackStackFree;
+    std::unordered_map<uint32_t, uint32_t> m_asyncCallbackStackSizes;
 
     std::atomic<uint32_t> m_missingFunctionPolicy{static_cast<uint32_t>(MissingFunctionPolicy::ContinueToTarget)};
     std::atomic<bool> m_missingFunctionReported{false};

@@ -2,7 +2,9 @@
 #include "ps2_runtime.h"
 #include "ps2_syscalls.h"
 #include "ps2_stubs.h"
+#include "Kernel/Stubs/CD.h"
 
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -705,6 +707,140 @@ void register_ps2_runtime_io_tests()
                      "sceCdSearchFile should report the host file size");
             t.IsTrue(readGuestU32(test.rdram.data(), fileAddr + 0) >= 0x00100000u,
                      "sceCdSearchFile should assign a pseudo LSN for the resolved host file");
+        });
+
+        tc.Run("pseudo LSN reads return the same host bytes the search registered", [](TestCase &t)
+        {
+            TestContext test;
+
+            constexpr uint32_t kSectorSize = 2048u;
+            std::vector<char> payload(kSectorSize * 2u, '\0');
+            std::memcpy(payload.data(), "BANK", 4);
+            std::memcpy(payload.data() + kSectorSize, "NEXT", 4);
+
+            std::filesystem::create_directories(test.paths.cdRoot / "sound");
+            {
+                std::ofstream out(test.paths.cdRoot / "sound" / "bank.bin", std::ios::binary);
+                out.write(payload.data(), static_cast<std::streamsize>(payload.size()));
+            }
+
+            constexpr uint32_t fileAddr = GUEST_BUFFER_AREA_START + 0x2200;
+            constexpr uint32_t pathAddr = GUEST_STRING_AREA_START + 0xC00;
+            writeGuestString(test.rdram.data(), pathAddr, "\\SOUND\\BANK.BIN;1");
+
+            clearContext(test.ctx);
+            setRegU32(test.ctx, 4, fileAddr);
+            setRegU32(test.ctx, 5, pathAddr);
+            ps2_stubs::sceCdSearchFile(test.rdram.data(), &test.ctx, nullptr);
+
+            t.Equals(getRegS32(&test.ctx, 2), 1, "sceCdSearchFile should resolve the host sound bank");
+            const uint32_t lbn = readGuestU32(test.rdram.data(), fileAddr + 0);
+            t.IsTrue(lbn >= 0x00100000u, "the registered LSN should be in the pseudo range");
+            t.Equals(readGuestU32(test.rdram.data(), fileAddr + 4), static_cast<uint32_t>(payload.size()),
+                     "sceCdSearchFile should report the host file size in bytes");
+
+            std::vector<uint8_t> sector(kSectorSize, 0xA5u);
+            t.IsTrue(ps2_stubs::readPseudoCdSectors(lbn, 1u, sector.data()),
+                     "the search LSN should read back as host file bytes");
+            t.IsTrue(std::memcmp(sector.data(), payload.data(), kSectorSize) == 0,
+                     "sector 0 should match the host file");
+
+            std::fill(sector.begin(), sector.end(), 0xA5u);
+            t.IsTrue(ps2_stubs::readPseudoCdSectors(lbn + 1u, 1u, sector.data()),
+                     "the next sector of the same file should read back");
+            t.IsTrue(std::memcmp(sector.data(), payload.data() + kSectorSize, kSectorSize) == 0,
+                     "sector 1 should match the host file");
+
+            std::fill(sector.begin(), sector.end(), 0xA5u);
+            t.IsFalse(ps2_stubs::readPseudoCdSectors(0u, 1u, sector.data()),
+                      "an LSN that no search registered should miss so a disc image can still be tried");
+            t.Equals(sector[0], static_cast<uint8_t>(0xA5u),
+                     "a missed pseudo read should leave the destination untouched");
+        });
+
+        tc.Run("sceCdStRead fills a request that runs past the end of the streamed file", [](TestCase &t)
+        {
+            TestContext test;
+
+            constexpr uint32_t kSectorSize = 2048u;
+            std::vector<char> payload(kSectorSize * 2u, 'M');
+            std::filesystem::create_directories(test.paths.cdRoot / "movies");
+            {
+                std::ofstream out(test.paths.cdRoot / "movies" / "tail.pss", std::ios::binary);
+                out.write(payload.data(), static_cast<std::streamsize>(payload.size()));
+            }
+
+            constexpr uint32_t fileAddr = GUEST_BUFFER_AREA_START + 0x2600;
+            constexpr uint32_t pathAddr = GUEST_STRING_AREA_START + 0x1000;
+            constexpr uint32_t modeAddr = GUEST_BUFFER_AREA_START + 0x2700;
+            constexpr uint32_t errAddr = GUEST_BUFFER_AREA_START + 0x2710;
+            constexpr uint32_t bufAddr = GUEST_BUFFER_AREA_START + 0x4000;
+            writeGuestString(test.rdram.data(), pathAddr, "\\MOVIES\\TAIL.PSS;1");
+
+            clearContext(test.ctx);
+            setRegU32(test.ctx, 4, fileAddr);
+            setRegU32(test.ctx, 5, pathAddr);
+            ps2_stubs::sceCdSearchFile(test.rdram.data(), &test.ctx, nullptr);
+            t.Equals(getRegS32(&test.ctx, 2), 1, "the streamed file should resolve");
+            const uint32_t lbn = readGuestU32(test.rdram.data(), fileAddr + 0);
+
+            clearContext(test.ctx);
+            setRegU32(test.ctx, 4, lbn);
+            setRegU32(test.ctx, 5, modeAddr);
+            ps2_stubs::sceCdStStart(test.rdram.data(), &test.ctx, nullptr);
+
+            std::memset(test.rdram.data() + bufAddr, 0xA5, kSectorSize * 4u);
+            clearContext(test.ctx);
+            setRegU32(test.ctx, 4, 4u);
+            setRegU32(test.ctx, 5, bufAddr);
+            setRegU32(test.ctx, 6, 0u);
+            setRegU32(test.ctx, 7, errAddr);
+            ps2_stubs::sceCdStRead(test.rdram.data(), &test.ctx, nullptr);
+            const int32_t first = getRegS32(&test.ctx, 2);
+
+            uint32_t total = static_cast<uint32_t>(first);
+            if (total < 4u)
+            {
+                clearContext(test.ctx);
+                setRegU32(test.ctx, 4, 4u - total);
+                setRegU32(test.ctx, 5, bufAddr + total * kSectorSize);
+                setRegU32(test.ctx, 6, 0u);
+                setRegU32(test.ctx, 7, errAddr);
+                ps2_stubs::sceCdStRead(test.rdram.data(), &test.ctx, nullptr);
+                total += static_cast<uint32_t>(getRegS32(&test.ctx, 2));
+            }
+
+            t.Equals(total, 4u, "a read past the file end should still deliver every requested sector");
+            t.Equals(test.rdram[bufAddr], static_cast<uint8_t>('M'), "the real file sectors should come first");
+            t.Equals(test.rdram[bufAddr + kSectorSize * 3u], static_cast<uint8_t>(0u),
+                     "sectors past the file end should be zero-filled");
+
+            clearContext(test.ctx);
+            ps2_stubs::sceCdStStop(test.rdram.data(), &test.ctx, nullptr);
+        });
+
+        tc.Run("sceCdSearchFile accepts a repeated ISO version suffix", [](TestCase &t)
+        {
+            TestContext test;
+
+            {
+                std::ofstream out(test.paths.cdRoot / "SYSTEM.CNF", std::ios::binary);
+                const std::string payload = "BOOT2 = cdrom0:\\SCUS_971.40;1\n";
+                out.write(payload.data(), static_cast<std::streamsize>(payload.size()));
+            }
+
+            constexpr uint32_t fileAddr = GUEST_BUFFER_AREA_START + 0x2400;
+            constexpr uint32_t pathAddr = GUEST_STRING_AREA_START + 0xE00;
+            writeGuestString(test.rdram.data(), pathAddr, "\\SYSTEM.CNF;1;1");
+
+            clearContext(test.ctx);
+            setRegU32(test.ctx, 4, fileAddr);
+            setRegU32(test.ctx, 5, pathAddr);
+            ps2_stubs::sceCdSearchFile(test.rdram.data(), &test.ctx, nullptr);
+
+            t.Equals(getRegS32(&test.ctx, 2), 1, "sceCdSearchFile should resolve SYSTEM.CNF despite ;1;1");
+            t.IsTrue(readGuestU32(test.rdram.data(), fileAddr + 4) > 0u,
+                     "sceCdSearchFile should report the host file size");
         });
 
         tc.Run("sceCdRead reads from explicit cdImage path", [](TestCase &t)

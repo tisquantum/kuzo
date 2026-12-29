@@ -14,12 +14,19 @@ find_package(Threads REQUIRED)
 add_library(ps2_gs_cache_backend_under_test STATIC
     "${PS2_GS_RUNTIME_DIR}/src/lib/gs/gs_cpu_backend.cpp"
     "${PS2_GS_RUNTIME_DIR}/src/lib/gs/gs_frontend.cpp"
+    "${PS2_GS_RUNTIME_DIR}/src/lib/gs/gs_threaded_backend.cpp"
+    "${PS2_GS_RUNTIME_DIR}/src/lib/gs/gs_gpu.cpp"
     "${PS2_GS_RUNTIME_DIR}/src/lib/gs/ps2_gs_memory.cpp"
+    "${PS2_GS_RUNTIME_DIR}/src/lib/ps2_profiler.cpp"
+    no_gpu.cpp
 )
 target_include_directories(ps2_gs_cache_backend_under_test PUBLIC "${PS2_GS_RUNTIME_DIR}/include")
 target_compile_features(ps2_gs_cache_backend_under_test PUBLIC cxx_std_20)
 target_compile_definitions(ps2_gs_cache_backend_under_test PRIVATE PS2_RUNTIME_LOGS=0 AGRESSIVE_LOGS=0)
 target_link_libraries(ps2_gs_cache_backend_under_test PUBLIC Threads::Threads)
+if(WIN32)
+    target_link_libraries(ps2_gs_cache_backend_under_test PUBLIC dbghelp winmm d3d11 d3dcompiler)
+endif()
 set_target_properties(ps2_gs_cache_backend_under_test PROPERTIES CXX_EXTENSIONS OFF)
 
 if(PS2_GS_CACHE_SANITIZERS)
@@ -37,7 +44,7 @@ function(add_gs_cache_suite target source prefix)
     set_target_properties(${target} PROPERTIES CXX_EXTENSIONS OFF)
     foreach(test_name IN LISTS ARGN)
         add_test(NAME "gs_cache.${prefix}.${test_name}" COMMAND ${target} "${test_name}")
-        set_tests_properties("gs_cache.${prefix}.${test_name}" PROPERTIES LABELS "gs;cache" TIMEOUT 60)
+        set_tests_properties("gs_cache.${prefix}.${test_name}" PROPERTIES LABELS "gs;cache" TIMEOUT 60 ENVIRONMENT "PS2X_GS_GPU=0;PS2X_GS_LINEAR=0;PS2X_GS_THREAD=0")
     endforeach()
 endfunction()
 

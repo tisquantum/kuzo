@@ -11,6 +11,7 @@ namespace ps2_syscalls
 
         if (runtime)
         {
+            runtime->memory().drainTransfers();
             auto &gs = runtime->memory().gs();
             const uint64_t smode2 =
                 (static_cast<uint64_t>(interlaced) & 0x1ull) |
@@ -64,6 +65,7 @@ namespace ps2_syscalls
         uint64_t oldImr = 0;
         if (runtime)
         {
+            runtime->memory().drainTransfers();
             oldImr = runtime->memory().gs().imr;
             runtime->memory().gs().imr = newImr;
         }
@@ -546,10 +548,12 @@ namespace ps2_syscalls
         static constexpr uint32_t kDefaultGuestHeapEnd = 0x01F00000u;
         uint32_t heapLimit = kDefaultGuestHeapEnd;
 
+        // An explicit size is the game's own memory map (e.g. heap running up to the
+        // main thread stack), so it may extend past the default end.
         if (heapSize != 0u && heapSize != 0xFFFFFFFFu)
         {
             const uint64_t candidate = static_cast<uint64_t>(heapBase) + static_cast<uint64_t>(heapSize);
-            heapLimit = static_cast<uint32_t>(std::min<uint64_t>(candidate, kDefaultGuestHeapEnd));
+            heapLimit = static_cast<uint32_t>(std::min<uint64_t>(candidate, PS2_RAM_SIZE));
         }
 
         if (heapLimit <= heapBase)

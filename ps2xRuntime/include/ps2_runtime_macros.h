@@ -311,6 +311,15 @@ inline float ps2_frsqrt(float a, float b)
     return ps2_fall_normal(a, b, r) ? r : ps2_frsqrt_slow(a, b);
 }
 
+// The EE FPU only rounds toward zero, and magnitudes of 2^31 or more saturate by sign.
+inline int32_t ps2_fcvt_w(float a)
+{
+    const uint32_t bits = std::bit_cast<uint32_t>(a);
+    if ((bits & PS2_FLOAT_EXP_MASK) >= 0x4F000000u)
+        return (bits & PS2_FLOAT_SIGN_MASK) != 0u ? INT32_MIN : INT32_MAX;
+    return static_cast<int32_t>(a);
+}
+
 enum class Ps2VecOp
 {
     Add,
@@ -367,6 +376,25 @@ inline __m128 ps2_vsub(__m128 a, __m128 b)
 inline __m128 ps2_vmul(__m128 a, __m128 b)
 {
     return ps2_vfinish(a, b, _mm_mul_ps(a, b), Ps2VecOp::Mul);
+}
+
+// CLIP judges x/y/z against +-|w| (denormal w acts as the smallest normal) and returns
+// +x,-x,+y,-y,+z,-z in bits 0..5.
+inline uint32_t ps2_vclip_flags(__m128 fs, __m128 ft)
+{
+    alignas(16) uint32_t s[4], t[4];
+    _mm_store_si128(reinterpret_cast<__m128i *>(s), _mm_castps_si128(fs));
+    _mm_store_si128(reinterpret_cast<__m128i *>(t), _mm_castps_si128(ft));
+    const int32_t limit = (t[3] & 0x7F800000u) != 0u ? static_cast<int32_t>(t[3] & 0x7FFFFFFFu) : 0x007FFFFF;
+    uint32_t flags = 0u;
+    for (int i = 0; i < 3; ++i)
+    {
+        if (static_cast<int32_t>(s[i]) > limit)
+            flags |= 1u << (i * 2);
+        if (static_cast<int32_t>(s[i] ^ 0x80000000u) > limit)
+            flags |= 2u << (i * 2);
+    }
+    return flags;
 }
 
 // PS2 VU (Vector Unit) operations
@@ -848,12 +876,12 @@ inline __m128i ps2_u64_to_epi64_pair(uint64_t value)
 #define FPU_CEIL_L_S(a) ((int64_t)ceilf((float)(a)))
 #define FPU_FLOOR_L_S(a) ((int64_t)floorf((float)(a)))
 #define FPU_ROUND_W_S(a) ((int32_t)nearbyintf((float)(a)))
-#define FPU_TRUNC_W_S(a) ((int32_t)(float)(a))
+#define FPU_TRUNC_W_S(a) ps2_fcvt_w((float)(a))
 #define FPU_CEIL_W_S(a) ((int32_t)ceilf((float)(a)))
 #define FPU_FLOOR_W_S(a) ((int32_t)floorf((float)(a)))
 #define FPU_CVT_S_W(a) ((float)(int32_t)(a))
 #define FPU_CVT_S_L(a) ((float)(int64_t)(a))
-#define FPU_CVT_W_S(a) ((int32_t)nearbyintf((float)(a)))
+#define FPU_CVT_W_S(a) ps2_fcvt_w((float)(a))
 #define FPU_CVT_L_S(a) ((int64_t)(float)(a))
 #define FPU_C_F_S(a, b) (0)
 #define FPU_C_UN_S(a, b) (isnan((float)(a)) || isnan((float)(b)))

@@ -3,6 +3,8 @@
 
 #include <cstdint>
 
+#include "ps2_vu1_spec.h"
+
 // Instruction field extraction helpers
 static inline uint8_t DEST(uint32_t i) { return (uint8_t)((i >> 21) & 0xF); }
 static inline uint8_t FT(uint32_t i) { return (uint8_t)((i >> 16) & 0x1F); }
@@ -24,6 +26,19 @@ static inline int16_t IMM15(uint32_t i)
     uint32_t hi4 = (i >> 21) & 0xF;
     uint32_t raw = (hi4 << 11) | lo11;
     return (int16_t)(int32_t)((int32_t)(raw << 17) >> 17);
+}
+
+// PS2X_VU1_DEPSTATS=1 (with PS2X_VU_NATIVE=0): how far back the last
+// program that wrote anything a VU1 program reads first is. Decides whether
+// VU1 programs could run in parallel.
+namespace vu1dep
+{
+    extern const bool g_on;
+    void memRead(uint32_t byteAddr);
+    void memWrite(uint32_t byteAddr, uint8_t lanes);
+
+    // Memory hooks also feed the speculative-VU1 track.
+    inline bool memHooks() { return g_on || vu1spec::t_track != nullptr; }
 }
 
 #endif

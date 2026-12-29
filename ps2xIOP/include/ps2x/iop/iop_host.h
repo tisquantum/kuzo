@@ -95,6 +95,12 @@ namespace ps2x::iop
         virtual void freeGuest(uint32_t address) = 0;
 
         virtual void audioCommand(uint32_t sid, uint32_t function, GuestBuffer send, GuestBuffer receive) = 0;
+        // The sound chip's output: interleaved left and right samples at 48 kHz.
+        virtual void audioOutput(const int16_t *samples, size_t frames)
+        {
+            (void)samples;
+            (void)frames;
+        }
 
         virtual std::string hostPath(HostPathKind kind) const = 0;
         virtual std::string translateGuestPath(std::string_view path) const = 0;
@@ -106,6 +112,17 @@ namespace ps2x::iop
                                   size_t size,
                                   size_t &bytesRead) = 0;
         virtual void closeHostFile(uint64_t handle) = 0;
+
+        // Disc sectors as numbered by the EE-side CD driver, so LSNs the game got from
+        // EE sceCdSearchFile read the same data when an IRX reads them. Return false
+        // for sectors the host does not map; the IOP then uses its own disc source.
+        virtual bool readCdSectors(uint32_t lsn, uint32_t sectors, void *destination)
+        {
+            (void)lsn;
+            (void)sectors;
+            (void)destination;
+            return false;
+        }
 
         virtual int32_t memoryCard(const MemoryCardRequest &request) = 0;
 

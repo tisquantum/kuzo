@@ -2,6 +2,13 @@
 #include "ps2x/iop/ps2_path.h"
 #include "../../ps2xIOP/tests/iop_compat_test_support.h"
 
+#include <filesystem>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+
+#include "Kernel/Syscalls/Helpers/State.h"
+
 void register_ps2_iop_tests()
 {
     MiniTest::Case("PS2IopSubsystem", [](TestCase &tc)
@@ -15,6 +22,10 @@ void register_ps2_iop_tests()
                      "separators and ISO version suffixes should normalize once");
             t.Equals(ps2x::iop::ps2PathLeafKey(cd), std::string("libsd"),
                      "module lookup should use a normalized IRX leaf key");
+
+            const ps2x::iop::ParsedPs2Path doubled = ps2x::iop::parsePs2Path("cdrom0:\\SYSTEM.CNF;1;1");
+            t.Equals(doubled.path, std::string("SYSTEM.CNF"),
+                     "a repeated ISO version suffix should be removed completely");
 
             const ps2x::iop::ParsedPs2Path rom = ps2x::iop::parsePs2Path("rom0:ROMVER");
             t.Equals(rom.device, ps2x::iop::Ps2PathDevice::Rom0,
@@ -69,6 +80,29 @@ void register_ps2_iop_tests()
             t.Equals(result.callbackPolicy, ps2x::iop::CallbackPolicy::RuntimeDefault,
                      "an unknown SID should preserve runtime callback handling");
 
+        });
+
+        tc.Run("kernel RAM pools do not overlap the callback stack arena", [](TestCase &t)
+        {
+            const uint32_t bootEnd = kBootModePoolBase + kBootModePoolBytes;
+            const uint32_t tlsEnd = kTlsPoolBase + kTlsPoolBytes;
+            const uint32_t packetEnd = kRpcPacketPoolBase + kRpcPacketPoolBytes;
+            const uint32_t serverEnd = kRpcServerPoolBase + kRpcServerPoolBytes;
+
+            t.IsTrue(kGuestSyscallTablePhysBase < kBootModePoolBase,
+                     "the syscall mirror should sit below the boot pool");
+            t.IsTrue(kGuestSyscallTableProbeBase < kGuestSyscallTablePhysBase,
+                     "the syscall probe should sit below the mirror");
+            t.Equals(kTlsPoolCount, 256u, "TLS should still cover a full PS2 thread table");
+            t.IsTrue(bootEnd <= kTlsPoolBase, "boot mode storage should end at or before TLS");
+            t.Equals(tlsEnd, kRpcPacketPoolBase, "TLS should end where the RPC packet pool starts");
+            t.Equals(packetEnd, kRpcServerPoolBase, "RPC packets should end where RPC servers start");
+            t.Equals(serverEnd, kAsyncCallbackStackFloor, "RPC servers should end where callback stacks start");
+            t.Equals(kAsyncCallbackStackTop, kGuestSyscallMirrorLimit,
+                     "callback stacks should end at the kernel RAM limit");
+            t.IsTrue(kAsyncCallbackStackTop <= 0x00080000u, "callback stacks should stay out of user RAM");
+            t.Equals((kAsyncCallbackStackTop - kAsyncCallbackStackFloor) / 0x4000u, 20u,
+                     "kernel RAM should hold 20 concurrent 16KB callback stacks");
         });
 
     });

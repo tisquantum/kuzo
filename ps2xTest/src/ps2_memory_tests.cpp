@@ -500,15 +500,21 @@ void register_ps2_memory_tests()
             mem.processVIF1Data(signPacket.data(), static_cast<uint32_t>(signPacket.size()));
 
             const uint8_t *vu1 = mem.getVU1Data();
+            auto bits = [](float value) -> uint32_t
+            {
+                uint32_t out = 0u;
+                std::memcpy(&out, &value, sizeof(out));
+                return out;
+            };
             uint32_t sx = 0, sy = 0, sz = 0, sw = 0;
             std::memcpy(&sx, vu1 + 0, 4);
             std::memcpy(&sy, vu1 + 4, 4);
             std::memcpy(&sz, vu1 + 8, 4);
             std::memcpy(&sw, vu1 + 12, 4);
-            t.Equals(sx, 0xFFFFFF80u, "sign-extend x");
-            t.Equals(sy, 0x00000001u, "sign-extend y");
-            t.Equals(sz, 0x00007FFFu, "sign-extend z");
-            t.Equals(sw, 0xFFFF8001u, "sign-extend w");
+            t.Equals(sx, bits(-128.0f), "sign-extend x");
+            t.Equals(sy, bits(1.0f), "sign-extend y");
+            t.Equals(sz, bits(32767.0f), "sign-extend z");
+            t.Equals(sw, bits(-32767.0f), "sign-extend w");
 
             // Same UNPACK with imm bit14 set => zero-extend.
             std::vector<uint8_t> zeroPacket;
@@ -525,10 +531,10 @@ void register_ps2_memory_tests()
             std::memcpy(&sy, vu1 + 4, 4);
             std::memcpy(&sz, vu1 + 8, 4);
             std::memcpy(&sw, vu1 + 12, 4);
-            t.Equals(sx, 0x0000FF80u, "zero-extend x");
-            t.Equals(sy, 0x00000001u, "zero-extend y");
-            t.Equals(sz, 0x00007FFFu, "zero-extend z");
-            t.Equals(sw, 0x00008001u, "zero-extend w");
+            t.Equals(sx, bits(65408.0f), "zero-extend x");
+            t.Equals(sy, bits(1.0f), "zero-extend y");
+            t.Equals(sz, bits(32767.0f), "zero-extend z");
+            t.Equals(sw, bits(32769.0f), "zero-extend w");
         });
 
         tc.Run("VIF UNPACK bit15 adds TOPS to destination address", [](TestCase &t)
@@ -769,6 +775,78 @@ void register_ps2_memory_tests()
             t.IsTrue((mem.vif1_regs.stat & (1u << 11)) == 0u, "FBRST.STC should clear VIF1 STAT.INT");
         });
 
+        tc.Run("VIF0 MARK from a scratchpad chain is visible through the MARK register", [](TestCase &t)
+        {
+            PS2Memory mem;
+            t.IsTrue(mem.initialize(), "PS2Memory initialize should succeed");
+
+            mem.write32(0x70000250u, 0x70000000u); // DMAtag end, qwc=0
+            mem.write32(0x70000254u, 0u);
+            mem.write32(0x70000258u, makeVifCmd(0x10u, 0u, 0u));       // FLUSHE
+            mem.write32(0x7000025Cu, makeVifCmd(0x07u, 0u, 0x1234u)); // MARK
+
+            t.IsTrue(mem.writeIORegister(0x10008020u, 0u), "VIF0 QWC write should succeed");
+            t.IsTrue(mem.writeIORegister(0x10008030u, 0xF0000250u), "VIF0 TADR write should succeed");
+            t.IsTrue(mem.writeIORegister(0x10008000u, 0x145u), "VIF0 chain kick with TTE should succeed");
+
+            t.Equals(mem.readIORegister(0x10003830u), 0x1234u, "VIF0_MARK should read back the MARK command value");
+
+            t.IsTrue(mem.writeIORegister(0x10003830u, 0u), "VIF0_MARK write should succeed");
+            t.Equals(mem.readIORegister(0x10003830u), 0u, "a CPU write should replace VIF0_MARK");
+        });
+
+        tc.Run("VIF1 chain longer than 4096 tags runs to its END tag", [](TestCase &t)
+        {
+            PS2Memory mem;
+            t.IsTrue(mem.initialize(), "PS2Memory initialize should succeed");
+
+            constexpr uint32_t kBase = 0x00100000u;
+            constexpr uint32_t kTags = 6000u;
+            for (uint32_t i = 0; i < kTags; ++i)
+            {
+                const uint32_t addr = kBase + i * 16u;
+                mem.write32(addr, 0x10000000u); // cnt, qwc=0
+                mem.write32(addr + 4u, 0u);
+                mem.write32(addr + 8u, 0u);
+                mem.write32(addr + 12u, 0u);
+            }
+            const uint32_t endAddr = kBase + kTags * 16u;
+            mem.write32(endAddr, 0x70000000u); // end, qwc=0
+            mem.write32(endAddr + 4u, 0u);
+            mem.write32(endAddr + 8u, 0u);
+            mem.write32(endAddr + 12u, 0u);
+
+            t.IsTrue(mem.writeIORegister(0x10009020u, 0u), "VIF1 QWC write should succeed");
+            t.IsTrue(mem.writeIORegister(0x10009030u, kBase), "VIF1 TADR write should succeed");
+            t.IsTrue(mem.writeIORegister(0x10009000u, 0x105u), "VIF1 chain kick should succeed");
+
+            const uint32_t chcr = mem.m_ioRegisters[0x10009000u];
+            t.Equals((chcr >> 28u) & 0x7u, 7u, "CHCR.TAG should hold the END tag that finished the chain");
+            t.IsTrue((chcr & 0x100u) == 0u, "the finished chain should clear CHCR.STR");
+        });
+
+        tc.Run("VIF1 chain with no payload still completes its channel", [](TestCase &t)
+        {
+            PS2Memory mem;
+            t.IsTrue(mem.initialize(), "PS2Memory initialize should succeed");
+
+            mem.write32(0x00020000u, 0x70000000u); // DMAtag end, qwc=0
+            mem.write32(0x00020004u, 0u);
+            mem.write32(0x00020008u, 0u);
+            mem.write32(0x0002000Cu, 0u);
+
+            t.IsTrue(mem.writeIORegister(0x10009020u, 0u), "VIF1 QWC write should succeed");
+            t.IsTrue(mem.writeIORegister(0x10009030u, 0x00020000u), "VIF1 TADR write should succeed");
+            t.IsTrue(mem.writeIORegister(0x10009000u, 0x105u), "VIF1 chain kick without TTE should succeed");
+
+            t.IsTrue((mem.m_ioRegisters[0x10009000u] & 0x100u) == 0u, "an empty chain should clear CHCR.STR");
+            t.IsTrue((mem.readIORegister(0x1000E010u) & (1u << 1u)) != 0u, "an empty chain should raise D_STAT channel 1");
+            const std::vector<uint32_t> causes = mem.consumeCompletedDmacCauses();
+            t.Equals(causes.size(), static_cast<size_t>(1u), "an empty chain should queue one DMAC completion");
+            if (!causes.empty())
+                t.Equals(causes[0], 1u, "the completion should use DMAC cause 1");
+        });
+
         tc.Run("VIF FBRST RST clears VIF1 command state", [](TestCase &t)
         {
             PS2Memory mem;
@@ -845,6 +923,74 @@ void register_ps2_memory_tests()
             mem.processVIF1Data(reinterpret_cast<const uint8_t *>(&mscntCmd), sizeof(mscntCmd));
             t.IsTrue((mem.vif1_regs.stat & (1u << 7)) == 0u, "MSCNT should toggle DBF again");
             t.Equals(mem.vif1_regs.tops, 0x30u, "DBF=0 should restore TOPS to BASE");
+        });
+
+        tc.Run("VIF0 UNPACK decodes compressed formats into VU0 data", [](TestCase &t)
+        {
+            PS2Memory mem;
+            t.IsTrue(mem.initialize(), "PS2Memory initialize should succeed");
+            uint8_t *vu0Data = mem.getVU0Data();
+            std::memset(vu0Data, 0, PS2_VU0_DATA_SIZE);
+
+            // STCYCL 1,1 then UNPACK S-8 unsigned (bit14), NUM=4, address 0x42.
+            uint8_t packet[12]{};
+            const uint32_t stcycl = makeVifCmd(0x01u, 0u, 0x0101u);
+            const uint32_t unpack = makeVifCmd(0x62u, 4u, 0x4042u);
+            std::memcpy(packet, &stcycl, 4);
+            std::memcpy(packet + 4, &unpack, 4);
+            const uint8_t bytes[4] = {0x01u, 0x80u, 0xFFu, 0x7Fu};
+            std::memcpy(packet + 8, bytes, 4);
+            mem.processVIF0Data(packet, sizeof(packet));
+
+            const uint32_t expected[4] = {1u, 0x80u, 0xFFu, 0x7Fu};
+            bool ok = true;
+            for (uint32_t v = 0; v < 4u; ++v)
+            {
+                uint32_t lanes[4]{};
+                std::memcpy(lanes, vu0Data + (0x42u + v) * 16u, sizeof(lanes));
+                for (uint32_t c = 0; c < 4u; ++c)
+                    ok = ok && lanes[c] == expected[v];
+            }
+            t.IsTrue(ok, "S-8 unsigned should zero-extend each byte into all four lanes of VU0 data");
+
+            // Addresses wrap at VU0's 256 quadwords, not VU1's 1024.
+            uint8_t wrapPacket[20]{};
+            const uint32_t v4 = makeVifCmd(0x6Cu, 1u, 0x0105u);
+            const uint32_t words[4] = {1u, 2u, 3u, 4u};
+            std::memcpy(wrapPacket, &v4, 4);
+            std::memcpy(wrapPacket + 4, words, 16);
+            mem.processVIF0Data(wrapPacket, sizeof(wrapPacket));
+            uint32_t wrapped[4]{};
+            std::memcpy(wrapped, vu0Data + 0x05u * 16u, sizeof(wrapped));
+            t.IsTrue(wrapped[0] == 1u && wrapped[3] == 4u, "VU0 UNPACK address 0x105 should wrap to qword 0x05");
+        });
+
+        tc.Run("VIF0 MSCAL starts VU0 and keeps processing the packet", [](TestCase &t)
+        {
+            PS2Memory mem;
+            t.IsTrue(mem.initialize(), "PS2Memory initialize should succeed");
+
+            std::vector<std::pair<uint32_t, uint32_t>> calls;
+            uint32_t mscntCalls = 0u;
+            mem.setVu0MscalCallback([&](uint32_t startPC, uint32_t itop) { calls.emplace_back(startPC, itop); });
+            mem.setVu0MscntCallback([&](uint32_t) { ++mscntCalls; });
+
+            const uint32_t packet[4] = {
+                makeVifCmd(0x04u, 0u, 0x0010u), // ITOP
+                makeVifCmd(0x14u, 0u, 0x0006u), // MSCAL
+                makeVifCmd(0x17u, 0u, 0u),      // MSCNT
+                makeVifCmd(0x07u, 0u, 0x1234u), // MARK
+            };
+            mem.processVIF0Data(reinterpret_cast<const uint8_t *>(packet), sizeof(packet));
+
+            t.Equals(calls.size(), static_cast<size_t>(1u), "MSCAL should start VU0 once");
+            if (!calls.empty())
+            {
+                t.Equals(calls[0].first, 0x30u, "VU0 start PC should be IMMEDIATE*8");
+                t.Equals(calls[0].second, 0x10u, "VU0 should see the pending ITOPS");
+            }
+            t.Equals(mscntCalls, 1u, "MSCNT should continue VU0");
+            t.Equals(mem.vif0_regs.mark, 0x1234u, "commands after MSCAL should still be processed");
         });
 
         tc.Run("VIF MSKPATH3 uses immediate bit15", [](TestCase &t)
@@ -2112,7 +2258,7 @@ void register_ps2_memory_tests()
             t.IsTrue(imageOk, "VIF1 DIRECT image should update GS VRAM through GIF path2");
         });
 
-        tc.Run("VIF1 DIRECT image tag can continue with raw image qwords", [](TestCase &t)
+        tc.Run("VIF1 DIRECT image tag continues in the next DIRECT", [](TestCase &t)
         {
             PS2Memory mem;
             t.IsTrue(mem.initialize(), "PS2Memory initialize should succeed");
@@ -2141,6 +2287,7 @@ void register_ps2_memory_tests()
             appendU32(packet, makeVifCmd(0x50u, 0u, 1u)); // DIRECT 1 QW payload: GIF IMAGE tag only.
             appendU64(packet, makeGifTag(1u, GIF_FMT_IMAGE, 0u, true));
             appendU64(packet, 0ull);
+            appendU32(packet, makeVifCmd(0x50u, 0u, 1u));
             for (uint32_t i = 0; i < 16u; ++i)
             {
                 packet.push_back(static_cast<uint8_t>(0xA0u + i));
@@ -2162,10 +2309,10 @@ void register_ps2_memory_tests()
                     }
                 }
             }
-            t.IsTrue(imageOk, "raw qwords after a DIRECT image tag should continue the PATH2 image upload");
+            t.IsTrue(imageOk, "the next DIRECT should continue the PATH2 image upload");
         });
 
-        tc.Run("VIF1 DIRECT finds an image continuation after packed setup", [](TestCase &t)
+        tc.Run("VIF1 DIRECT continues an image tag opened after packed setup", [](TestCase &t)
         {
             PS2Memory mem;
             t.IsTrue(mem.initialize(), "PS2Memory initialize should succeed");
@@ -2194,6 +2341,7 @@ void register_ps2_memory_tests()
             appendU64(packet, GS_REG_TEXA);
             appendU64(packet, makeGifTag(1u, GIF_FMT_IMAGE, 0u, true));
             appendU64(packet, 0ull);
+            appendU32(packet, makeVifCmd(0x50u, 0u, 1u)); // the next DIRECT carries the pixels
             for (uint32_t i = 0; i < 16u; ++i)
                 packet.push_back(static_cast<uint8_t>(0xC0u + i));
 
@@ -2213,7 +2361,7 @@ void register_ps2_memory_tests()
                     }
                 }
             }
-            t.IsTrue(imageOk, "raw image continuation after packed setup should not be decoded as VIF/GIF registers");
+            t.IsTrue(imageOk, "an image tag left open by one DIRECT should take its pixels from the next");
         });
 
         tc.Run("unaligned accesses throw", [](TestCase &t)

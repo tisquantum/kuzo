@@ -1,7 +1,9 @@
 #include "ps2_iop_host.h"
+#include "runtime/ps2_sound.h"
 
 #include "ps2_runtime.h"
 #include "ps2_stubs.h"
+#include "Kernel/Stubs/CD.h"
 #include "Kernel/Stubs/SIF.h"
 #include "runtime/ps2_memory.h"
 #include "Kernel/Stubs/MemoryCard.h"
@@ -267,6 +269,11 @@ void PS2IopHostAdapter::audioCommand(uint32_t sid,
                                             receive.size);
 }
 
+void PS2IopHostAdapter::audioOutput(const int16_t *samples, size_t frames)
+{
+    ps2x::sound::push(samples, frames);
+}
+
 std::string PS2IopHostAdapter::hostPath(ps2x::iop::HostPathKind kind) const
 {
     const PS2Runtime::IoPaths &paths = PS2Runtime::getIoPaths();
@@ -403,6 +410,11 @@ void PS2IopHostAdapter::closeHostFile(uint64_t handle)
     {
         std::fclose(stream);
     }
+}
+
+bool PS2IopHostAdapter::readCdSectors(uint32_t lsn, uint32_t sectors, void *destination)
+{
+    return ps2_stubs::readPseudoCdSectors(lsn, sectors, static_cast<uint8_t *>(destination));
 }
 
 int32_t PS2IopHostAdapter::memoryCard(const ps2x::iop::MemoryCardRequest &request)

@@ -242,22 +242,31 @@ inline std::filesystem::path g_host_cwd;
 inline std::filesystem::path g_cdrom_cwd;
 inline std::string g_ps2_cwd_device = "host0";
 
-static constexpr uint32_t kRpcPacketSize = 64;
-static constexpr uint32_t kRpcPacketPoolBase = 0x01F00000;
-static constexpr uint32_t kRpcPacketPoolBytes = 0x00010000;
-static constexpr uint32_t kRpcPacketPoolCount = kRpcPacketPoolBytes / kRpcPacketSize;
-static constexpr uint32_t kRpcServerPoolBase = 0x01F10000;
-static constexpr uint32_t kRpcServerPoolBytes = 0x00010000;
-static constexpr uint32_t kRpcServerStride = 0x80;
-static constexpr uint32_t kRpcServerPoolCount = kRpcServerPoolBytes / kRpcServerStride;
+// Kernel-owned pools sit in kernel RAM (below 0x80000) so they never overlap a game's
+// heap or stack. Layout, low to high:
+//   0x14000 boot mode, 0x18000 TLS, 0x28000 RPC packets, 0x2C000 RPC servers,
+//   0x30000-0x80000 async callback stacks (ps2_runtime.cpp).
+// The syscall mirror lives at 0x11F80 and is only a few hundred bytes for real
+// syscall numbers; these pools stay above it.
+static constexpr uint32_t kBootModePoolBase = 0x00014000;
+static constexpr uint32_t kBootModePoolBytes = 0x00001000;
 
-static constexpr uint32_t kTlsPoolBase = 0x01F20000;
+static constexpr uint32_t kTlsPoolBase = 0x00018000;
 static constexpr uint32_t kTlsPoolBytes = 0x00010000;
 static constexpr uint32_t kTlsBlockSize = 0x100;
 static constexpr uint32_t kTlsPoolCount = kTlsPoolBytes / kTlsBlockSize;
 
-static constexpr uint32_t kBootModePoolBase = 0x01F30000;
-static constexpr uint32_t kBootModePoolBytes = 0x00001000;
+static constexpr uint32_t kRpcPacketSize = 64;
+static constexpr uint32_t kRpcPacketPoolBase = 0x00028000;
+static constexpr uint32_t kRpcPacketPoolBytes = 0x00004000;
+static constexpr uint32_t kRpcPacketPoolCount = kRpcPacketPoolBytes / kRpcPacketSize;
+static constexpr uint32_t kRpcServerPoolBase = 0x0002C000;
+static constexpr uint32_t kRpcServerPoolBytes = 0x00004000;
+static constexpr uint32_t kRpcServerStride = 0x80;
+static constexpr uint32_t kRpcServerPoolCount = kRpcServerPoolBytes / kRpcServerStride;
+
+static constexpr uint32_t kAsyncCallbackStackFloor = 0x00030000;
+static constexpr uint32_t kAsyncCallbackStackTop = 0x00080000;
 
 static constexpr uint32_t kSifRpcModeNowait = 0x01;
 static constexpr uint32_t kSifRpcModeNoWbDc = 0x02;

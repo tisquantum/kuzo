@@ -37,6 +37,9 @@ namespace ps2x::iop::detail
         constexpr uint32_t kCallStackSize = 0x2000u;
         constexpr uint32_t kCallStackCapacity = (kCallStackLimit - kCallStackBase) / kCallStackSize;
         constexpr uint64_t kCdvdCompletionCycles = 128u;
+        constexpr uint64_t kCallYieldSlice = 65536u;
+        constexpr size_t kSoundChunk = 64u; // frames handed to the host at a time
+        constexpr uint32_t kMaxCallYieldDepth = 4u;
 
         uint32_t physicalAddress(uint32_t address)
         {
@@ -129,8 +132,11 @@ namespace ps2x::iop::detail
             nextModuleId = 1;
             moduleCursor = kModuleLoadBase;
             totalCycles = 0;
+            nextSoundCycle = 0;
+            grantedCycles = 0;
             totalInstructions = 0;
             eeCycleCarry = 0;
+            pendingEeCycles = 0;
             activeCpu = nullptr;
             lastError.clear();
             servicingDmaInterrupts = false;
@@ -193,6 +199,29 @@ namespace ps2x::iop::detail
         bool zeroRam(uint32_t address, size_t size)
         {
             return memory.zeroRam(address, size);
+        }
+
+        // Runs the sound chip up to now. Called often enough that register
+        // writes land within a sample of their time.
+        void runSound()
+        {
+            IopSpu2 &spu2 = memory.spu2();
+            while (totalCycles >= nextSoundCycle)
+            {
+                spu2.tick();
+                nextSoundCycle += IopSpu2::CyclesPerSample;
+            }
+            for (uint32_t finished = spu2.takeFinishedStreams(), core = 0u; finished != 0u; finished >>= 1u, ++core)
+                if ((finished & 1u) != 0u)
+                    pendingDmaInterrupts[IopMemory::soundDmaIrq(core)] = totalCycles;
+            if (spu2.takeInterrupt())
+                pendingDmaInterrupts[IopSpu2::Irq] = totalCycles;
+            std::vector<int16_t> &output = spu2.output();
+            if (output.size() >= kSoundChunk * 2u)
+            {
+                host.audioOutput(output.data(), output.size() / 2u);
+                output.clear();
+            }
         }
 
         bool isHardwareAddress(uint32_t phys) const
@@ -385,6 +414,13 @@ namespace ps2x::iop::detail
                 ++totalCycles;
                 if (disposition == ImportDisposition::JumpToGuest)
                     return true;
+                if (cpu.blockRetry)
+                {
+                    cpu.blockRetry = false;
+                    cpu.yielded = true;
+                    cpu.branchPending = false;
+                    return true;
+                }
                 cpu.pc = cpu.gpr[31];
                 cpu.branchPending = false;
                 return !cpu.stopped;
@@ -406,6 +442,8 @@ namespace ps2x::iop::detail
             {
                 if (!step(cpu))
                     break;
+                if (totalCycles >= nextSoundCycle)
+                    runSound();
                 if (!servicingDmaInterrupts && !pendingDmaInterrupts.empty())
                     servicePendingDmaInterrupts();
                 if (!servicingGuestCallbacks && !pendingGuestCallbacks.empty())
@@ -413,6 +451,18 @@ namespace ps2x::iop::detail
             }
             activeCpu = previous;
             return static_cast<uint32_t>(totalInstructions - start);
+        }
+
+        bool releaseCallAndRunReady(uint64_t minimumCycles)
+        {
+            if (callYieldDepth >= kMaxCallYieldDepth)
+                return false;
+            ++callYieldDepth;
+            const int suspended = kernel.suspendCurrent();
+            runCycles(std::max(minimumCycles, kCallYieldSlice));
+            kernel.resumeCurrent(suspended);
+            --callYieldDepth;
+            return true;
         }
 
         uint32_t callFunction(uint32_t address,
@@ -455,7 +505,49 @@ namespace ps2x::iop::detail
                 cpu.gpr[29] = kCallStackBase - 32u;
             }
             cpu.gpr[31] = kCallReturnSentinel;
-            runCpu(cpu, budget);
+            const uint64_t callStart = totalInstructions;
+            uint32_t consumed = 0u;
+            constexpr uint32_t kCallPreemptQuantum = 2048u;
+            while (consumed < budget)
+            {
+                const uint32_t quantum = std::min(kCallPreemptQuantum, budget - consumed);
+                consumed += runCpu(cpu, quantum);
+                if (cpu.stopped || cpu.pc == kCallReturnSentinel)
+                    break;
+                if (cpu.yielded && cpu.offThreadWait)
+                {
+                    const uint64_t delay = cpu.offThreadDelay;
+                    cpu.yielded = false;
+                    cpu.offThreadWait = false;
+                    cpu.offThreadDelay = 0u;
+                    if (!releaseCallAndRunReady(delay))
+                        break;
+                    continue;
+                }
+                if (cpu.yielded)
+                    break;
+                // A guest call otherwise owns the IOP until it returns, so a
+                // busy poll never lets the timer or worker that it is waiting
+                // on run. Give them a slice after each quantum.
+                if (callYieldDepth == 0u)
+                    (void)releaseCallAndRunReady(0u);
+            }
+            if (cpu.pc != kCallReturnSentinel || cpu.yielded)
+            {
+                static uint32_t abandonedLogs = 0u;
+                if (abandonedLogs < 24u)
+                {
+                    ++abandonedLogs;
+                    std::ostringstream out;
+                    out << "[IOP] guest call abandoned entry=0x" << std::hex << address
+                        << " pc=0x" << cpu.pc
+                        << " ra=0x" << cpu.gpr[31]
+                        << " v0=0x" << cpu.gpr[2]
+                        << " yielded=" << std::dec << (cpu.yielded ? 1 : 0)
+                        << " insns=" << (totalInstructions - callStart);
+                    log(LogLevel::Warning, out.str());
+                }
+            }
             return cpu.gpr[2];
         }
 
@@ -502,7 +594,16 @@ namespace ps2x::iop::detail
             try
             {
                 for (const int irq : completed)
+                {
+                    // The chip reports a transfer as complete when its interrupt
+                    // is delivered. At transfer start the driver would clear
+                    // that while programming the channel, and its handler would
+                    // spin until it gives up.
+                    for (uint32_t core = 0u; core < 2u; ++core)
+                        if (irq == IopMemory::soundDmaIrq(core))
+                            memory.spu2().finishDma(core);
                     (void)intrman.dispatchInterrupt(irq, *this);
+                }
             }
             catch (...)
             {
@@ -560,6 +661,8 @@ namespace ps2x::iop::detail
                 const uint64_t target = totalCycles + cycles;
                 while (totalCycles < target)
                 {
+                    if (totalCycles >= nextSoundCycle)
+                        runSound();
                     servicePendingDmaInterrupts();
                     servicePendingGuestCallbacks();
                     timrman.serviceDue(totalCycles, *this);
@@ -571,7 +674,7 @@ namespace ps2x::iop::detail
                             nextWake = std::min(nextWake, completionCycle);
                         if (!pendingGuestCallbacks.empty())
                             nextWake = std::min(nextWake, pendingGuestCallbacks.begin()->first);
-                        nextWake = timrman.nextEventCycle(nextWake);
+                        nextWake = std::min(timrman.nextEventCycle(nextWake), nextSoundCycle);
                         totalCycles = std::max(totalCycles + 1u, std::min(target, nextWake));
                         continue;
                     }
@@ -593,6 +696,7 @@ namespace ps2x::iop::detail
             ModuleLoadResult result{true, -1, -1};
             const IopImageLoadResult loaded = IopModuleLoader::load(image, memory, moduleCursor);
             moduleCursor = loaded.nextModuleCursor;
+            memory.setModuleEnd((moduleCursor + 0xFFu) & ~0xFFu);
             if (!loaded)
             {
                 if (loaded.error == IopImageLoadError::InvalidElf)
@@ -678,6 +782,23 @@ namespace ps2x::iop::detail
             return true;
         }
 
+        void collectDebugLines(std::vector<std::string> &lines) const
+        {
+            for (const auto &[id, module] : modules)
+            {
+                std::ostringstream line;
+                line << "[IOP module] id=" << id
+                     << " " << module.name
+                     << " base=0x" << std::hex << module.base
+                     << " size=0x" << module.size
+                     << " entry=0x" << module.entry
+                     << (module.resident ? " resident" : " stopped");
+                lines.push_back(line.str());
+            }
+            kernel.collectDebugLines(lines);
+            rpc.collectDebugLines(lines);
+        }
+
         IopHost &host;
         IopMemory memory;
         IopSysmem sysmem;
@@ -700,13 +821,21 @@ namespace ps2x::iop::detail
         uint32_t nextModuleId = 1;
         uint32_t moduleCursor = kModuleLoadBase;
         uint64_t totalCycles = 0;
+        uint64_t nextSoundCycle = 0;
+        uint64_t grantedCycles = 0; // what the EE's clock has allowed so far
         uint64_t totalInstructions = 0;
         uint64_t eeCycleCarry = 0;
+        // Guest calls hand the IOP 8 EE cycles at a time, which is one IOP
+        // cycle. Entering the scheduler that often costs more than the work.
+        // The pad and SIF paths time out if this lag grows past a few hundred
+        // EE cycles.
+        uint64_t pendingEeCycles = 0;
         CpuState *activeCpu = nullptr;
         std::string lastError;
         bool servicingDmaInterrupts = false;
         bool servicingGuestCallbacks = false;
         uint32_t callDepth = 0u;
+        uint32_t callYieldDepth = 0u;
         GuestCallback secrMcCommandHandler;
         GuestCallback secrMcDevIdHandler;
         GuestCallback checkKelfPathCallback;
@@ -741,11 +870,24 @@ namespace ps2x::iop::detail
 
     void IopEmulator::runEeCycles(uint64_t eeCycles) noexcept
     {
-        const uint64_t total = m_impl->eeCycleCarry + eeCycles;
+        constexpr uint64_t kMaxLagCycles = 64u;
+        constexpr uint64_t kMaxLeadCycles = 36864u * 50u; // 50 ms
+        m_impl->pendingEeCycles += eeCycles;
+        if (m_impl->pendingEeCycles < kMaxLagCycles)
+            return;
+        const uint64_t grant = m_impl->pendingEeCycles;
+        m_impl->pendingEeCycles = 0;
+        const uint64_t total = m_impl->eeCycleCarry + grant;
         const uint64_t iopCycles = total / 8u;
         m_impl->eeCycleCarry = total % 8u;
-        if (iopCycles)
-            m_impl->runCycles(iopCycles);
+        if (!iopCycles)
+            return;
+        // Calls from the EE run at once, ahead of the clock. That time is taken
+        // off here, or timers and sound would run fast.
+        m_impl->grantedCycles = std::max(m_impl->grantedCycles + iopCycles,
+                                         m_impl->totalCycles > kMaxLeadCycles ? m_impl->totalCycles - kMaxLeadCycles : 0u);
+        if (m_impl->grantedCycles > m_impl->totalCycles)
+            m_impl->runCycles(m_impl->grantedCycles - m_impl->totalCycles);
     }
 
     RpcResult IopEmulator::handleRpc(const RpcRequest &request)
@@ -825,6 +967,11 @@ namespace ps2x::iop::detail
     uint32_t IopEmulator::rpcServerCount() const noexcept
     {
         return static_cast<uint32_t>(m_impl->rpc.serverCount());
+    }
+
+    void IopEmulator::collectDebugLines(std::vector<std::string> &lines) const
+    {
+        m_impl->collectDebugLines(lines);
     }
 
 }

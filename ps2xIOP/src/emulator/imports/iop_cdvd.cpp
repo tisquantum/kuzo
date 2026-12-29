@@ -12,6 +12,7 @@
 #include <cstring>
 #include <filesystem>
 #include <limits>
+#include <sstream>
 #include <string>
 #include <system_error>
 #include <unordered_map>
@@ -119,12 +120,16 @@ namespace ps2x::iop::detail
         std::string normalizedIsoComponent(std::string_view value)
         {
             std::string result(value);
-            const size_t semicolon = result.rfind(';');
-            if (semicolon != std::string::npos && semicolon + 1u < result.size() &&
-                std::all_of(result.begin() + static_cast<std::ptrdiff_t>(semicolon + 1u), result.end(),
-                            [](unsigned char ch)
-                            { return std::isdigit(ch) != 0; }))
+            while (!result.empty())
             {
+                const size_t semicolon = result.rfind(';');
+                if (semicolon == std::string::npos || semicolon + 1u >= result.size() ||
+                    !std::all_of(result.begin() + static_cast<std::ptrdiff_t>(semicolon + 1u), result.end(),
+                                 [](unsigned char ch)
+                                 { return std::isdigit(ch) != 0; }))
+                {
+                    break;
+                }
                 result.resize(semicolon);
             }
             std::transform(result.begin(), result.end(), result.begin(),
@@ -440,11 +445,78 @@ namespace ps2x::iop::detail
             return true;
         }
 
+        // The nodes of a real disc image, with their sectors on it.
+        bool buildFromImage()
+        {
+            auto read = [&](uint32_t lsn, std::vector<uint8_t> &bytes)
+            {
+                size_t bytesRead = 0u;
+                return host.readHostFile(imageHandle, static_cast<uint64_t>(lsn) * kSectorSize, bytes.data(), bytes.size(), bytesRead) &&
+                       bytesRead == bytes.size();
+            };
+            auto le32 = [](const uint8_t *at)
+            { return at[0] | (at[1] << 8u) | (at[2] << 16u) | (static_cast<uint32_t>(at[3]) << 24u); };
+
+            std::vector<uint8_t> volume(kSectorSize);
+            if (!read(kPrimaryVolumeDescriptorLsn, volume) || std::memcmp(volume.data() + 1u, "CD001", 5u) != 0)
+                return false;
+            nodes.clear();
+            IsoNode root;
+            root.directory = true;
+            root.lsn = le32(volume.data() + 158u);
+            root.size = le32(volume.data() + 166u);
+            root.sectors = alignSectors(root.size);
+            nodes.push_back(std::move(root));
+            for (size_t current = 0u; current < nodes.size(); ++current)
+            {
+                if (!nodes[current].directory)
+                    continue;
+                if (nodes[current].size > 4u * 1024u * 1024u || nodes.size() > 65536u)
+                    return false;
+                std::vector<uint8_t> bytes(nodes[current].size);
+                if (!read(nodes[current].lsn, bytes))
+                    return false;
+                for (size_t at = 0u; at + 34u <= bytes.size();)
+                {
+                    const size_t length = bytes[at];
+                    if (length == 0u)
+                    {
+                        at = (at / kSectorSize + 1u) * kSectorSize;
+                        continue;
+                    }
+                    const size_t nameLength = bytes[at + 32u];
+                    if (length < 34u || at + length > bytes.size() || 33u + nameLength > length)
+                        return false;
+                    if (nameLength > 1u || bytes[at + 33u] > 1u)
+                    {
+                        IsoNode node;
+                        node.identifier.assign(reinterpret_cast<const char *>(&bytes[at + 33u]), nameLength);
+                        node.parent = current;
+                        node.directory = (bytes[at + 25u] & 2u) != 0u;
+                        node.lsn = le32(&bytes[at + 2u]);
+                        node.size = le32(&bytes[at + 10u]);
+                        node.sectors = alignSectors(node.size);
+                        nodes[current].children.push_back(nodes.size());
+                        nodes.push_back(std::move(node));
+                    }
+                    at += length;
+                }
+            }
+            return true;
+        }
+
         bool buildVirtualIso()
         {
             if (virtualIsoBuilt)
                 return virtualIsoValid;
             virtualIsoBuilt = true;
+
+            if (const std::string imagePath = host.hostPath(HostPathKind::CdImage); !imagePath.empty())
+            {
+                if (imageHandle == 0u)
+                    imageHandle = host.openHostFile(imagePath);
+                return virtualIsoValid = imageHandle != 0u && buildFromImage();
+            }
 
             const std::string rootValue = host.hostPath(HostPathKind::CdRoot);
             if (rootValue.empty())
@@ -667,8 +739,8 @@ namespace ps2x::iop::detail
             const size_t byteCount = static_cast<size_t>(byteCount64);
             std::vector<uint8_t> bytes(byteCount, 0u);
 
-            bool read = false;
-            const std::string imagePath = host.hostPath(HostPathKind::CdImage);
+            bool read = host.readCdSectors(lsn, sectors, bytes.data());
+            const std::string imagePath = read ? std::string{} : host.hostPath(HostPathKind::CdImage);
             if (!imagePath.empty())
             {
                 if (imageHandle == 0u)
@@ -700,6 +772,16 @@ namespace ps2x::iop::detail
 
             if (!read || !memory.writeRam(destination, bytes.data(), bytes.size()))
             {
+                static uint32_t readFailLogs = 0u;
+                if (readFailLogs < 12u)
+                {
+                    ++readFailLogs;
+                    std::ostringstream out;
+                    out << "[IOP cdvd] sceCdRead failed lsn=0x" << std::hex << lsn
+                        << " sectors=" << std::dec << sectors
+                        << " dest=0x" << std::hex << destination;
+                    host.log(LogLevel::Warning, out.str());
+                }
                 lastError = kCdvdErrorRead;
                 return false;
             }
