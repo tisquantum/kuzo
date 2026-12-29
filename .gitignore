@@ -1,25 +1,75 @@
+# Build output
 /bin/
 /intermediate/
+/build/
+/out/
+/dist/
 .vs/
-out
 .vscode
+.idea/
+out
 build
-
 *.exe
+*.dll
+*.lib
+*.obj
+*.pdb
 *.ilk
 *.exp
 *.log
 *.tlog
 *.ipch
+*.stackdump
+__pycache__/
 
-# Now we can place the dump code here and test while expand the Runtime
+# Your copy of the game, and everything made from it. Never commit these.
+/game/
+*.iso
+*.chd
+*.cue
+*.elf
+*.irx
+*.wad
+*.pss
+*.vag
+SCUS_*
+SLUS_*
+SLES_*
+SCES_*
 ps2xRuntime/include/ps2_recompiled_functions.h
 ps2xRuntime/include/ps2_recompiled_stubs.h
-ps2xRuntime/src/runner/ps2_recompiled_functions.cpp
-ps2xRuntime/src/runner/register_functions.cpp
+ps2xRuntime/src/runner/*
+!ps2xRuntime/src/runner/register_functions.cpp
+!ps2xRuntime/src/runner/zz_kri_overrides.cpp
 ps2xRuntime/output
-ps2xRuntime/src/runner
+
+# What the program writes when it runs from this folder
+/mc0/
+/mc1/
+/saves/
+/cache/
+/logs/
+/screenshots/
+/recompdata/
+/last_game.txt
+/portable.txt
+ps2x_settings.ini
+ps2x_perf.csv
+imgui.ini
+ps2_debug_dumps/
+ps2_profile_*.txt
+
+# Local tools and measurements
+/ghidra/
+/reference/
+/third_party/
+/prof_*.txt
+/run_*.txt
+
+# Android
 android/app/.cxx/
 android/local.properties
-android/.gradle/ 
-.idea/
+android/.gradle/
+
+# Compiled shaders: the build uses the .inc files
+*.spv
