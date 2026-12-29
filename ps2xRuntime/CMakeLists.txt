@@ -390,6 +390,7 @@ add_library(ps2_runtime STATIC
     src/lib/ps2_memory.cpp
     src/lib/ps2_pad.cpp
     src/lib/ps2_input_host.cpp
+    src/lib/ps2_input_linux.cpp
     src/lib/ps2_dualsense.cpp
     src/lib/ps2_prompts.cpp
     src/lib/ps2_disc.cpp
@@ -533,8 +534,27 @@ target_include_directories(ps2_runtime PUBLIC
 )
 
 target_link_libraries(ps2_runtime PUBLIC ps2_host_backend ffmpeg ps2_iop)
-if(WIN32)
-    target_link_libraries(ps2_runtime PUBLIC d3d11 d3dcompiler)
+
+# A Linux PC: the Vulkan renderer in an X11 window (also under Wayland, through
+# XWayland), like raylib's own.
+set(PS2X_IS_LINUX_DESKTOP OFF)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64" AND NOT PS2X_IS_VITA AND NOT PS2X_IS_ANDROID)
+    set(PS2X_IS_LINUX_DESKTOP ON)
+    find_package(X11 REQUIRED)
+    target_compile_definitions(ps2_runtime PUBLIC PS2X_X11=1)
+    target_include_directories(ps2_runtime PRIVATE ${X11_INCLUDE_DIR})
+    target_link_libraries(ps2_runtime PUBLIC ${X11_X11_LIB} ${CMAKE_DL_LIBS})
+endif()
+
+# MSVC, which most of this was written with, doesn't assume strict aliasing.
+if(NOT MSVC)
+    target_compile_options(ps2_runtime PUBLIC -fno-strict-aliasing)
+endif()
+
+if(WIN32 OR PS2X_IS_LINUX_DESKTOP)
+    if(WIN32)
+        target_link_libraries(ps2_runtime PUBLIC d3d11 d3dcompiler)
+    endif()
     # Vulkan is loaded at run time (volk); only headers are needed to build.
     set(PS2X_THIRD_PARTY_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../third_party")
     if(EXISTS "${PS2X_THIRD_PARTY_DIR}/volk/volk.h" AND EXISTS "${PS2X_THIRD_PARTY_DIR}/Vulkan-Headers/include")
@@ -575,9 +595,17 @@ endif()
 
 ps2x_stage_ffmpeg_runtime_dlls(ps2EntryRunner)
 
+if(PS2X_IS_LINUX_DESKTOP)
+    # A release has its FFmpeg in lib. The exported names are for crash logs.
+    set_target_properties(ps2EntryRunner PROPERTIES
+        BUILD_WITH_INSTALL_RPATH ON
+        INSTALL_RPATH "$ORIGIN/lib"
+        ENABLE_EXPORTS ON)
+endif()
+
 # What the program needs to make the game from the player's disc (ps2_game_build.cpp).
 # Clang comes from an installed LLVM; a release adds its own (tools/package.py).
-if(WIN32 AND TARGET ps2_recomp)
+if((WIN32 OR PS2X_IS_LINUX_DESKTOP) AND TARGET ps2_recomp)
     set(PS2X_KIT_DIR "$<TARGET_FILE_DIR:ps2EntryRunner>/kit")
     set(PS2X_KIT_GAME "${CMAKE_CURRENT_SOURCE_DIR}/../games/mark-of-kri")
     set(PS2X_KIT_INCLUDE "${CMAKE_CURRENT_SOURCE_DIR}/include")

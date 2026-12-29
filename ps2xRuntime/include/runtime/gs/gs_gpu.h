@@ -66,6 +66,7 @@ protected:
     std::unique_ptr<Impl> m;
 };
 
+// An HWND, or an X11 window id.
 void GsGpuSetHostWindow(void *window);
 void *GsGpuHostWindow();
 void GsGpuPublish(GsGpuRaster *raster);
@@ -85,6 +86,6 @@ void GsGpuPostSnapshot(const uint8_t *rgba, uint32_t width, uint32_t height);
 // Copies the latest posted frame; false when there is none since the last take.
 bool GsGpuTakeSnapshot(std::vector<uint8_t> &rgba, uint32_t &width, uint32_t &height);
 
-#if defined(_WIN32)
+#if defined(_WIN32) || defined(PS2X_X11)
 std::unique_ptr<GsGpuRaster> CreateVulkanGsRaster();
 #endif

@@ -8,9 +8,11 @@
 #include "runtime/ps2_input.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <fstream>
+#include <initializer_list>
 #include <iostream>
 #include <map>
 #include <set>
@@ -22,6 +24,15 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#elif defined(PS2X_X11)
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <sys/file.h>
+#include <sys/prctl.h>
+#include <sys/resource.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #endif
 
 void ps2xVu0MacroFlags(R5900Context *ctx, __m128 result, uint32_t dest); // ps2_runtime.cpp
@@ -165,11 +176,28 @@ namespace ps2x::build
         return g_ps2RecompiledFunctionTableBase == 0u;
     }
 
-#if defined(_WIN32)
+#if defined(_WIN32) || defined(PS2X_X11)
     namespace
     {
         const fs::path kFolder = "build";
-        const fs::path kLibrary = kFolder / "kuzo_game.dll";
+#if defined(_WIN32)
+        constexpr const char *kLibraryName = "kuzo_game.dll";
+        constexpr const char *kCompiler = "clang.exe", *kLinker = "lld-link.exe", *kRecompiler = "ps2_recomp.exe";
+#else
+        constexpr const char *kLibraryName = "kuzo_game.so";
+        constexpr const char *kCompiler = "clang", *kLinker = "ld.lld", *kRecompiler = "ps2_recomp";
+#endif
+        using Text = fs::path::string_type;
+        using Words = std::vector<Text>;
+        // Only for words without other than plain characters.
+        Words words(std::initializer_list<const char *> plain)
+        {
+            Words out;
+            for (const char *word : plain)
+                out.emplace_back(word, word + std::char_traits<char>::length(word));
+            return out;
+        }
+        const fs::path kLibrary = kFolder / kLibraryName;
         const fs::path kVersion = kFolder / "version.txt";
         const fs::path kLog = kFolder / "build.log";
         const fs::path kWork = kFolder / "work";
@@ -201,13 +229,25 @@ namespace ps2x::build
 
         fs::path kit() { return ps2x::host::programFolder() / "kit"; }
 
-        // The folder with clang.exe and lld-link.exe: the kit's own, or an installed LLVM.
+        // The folder with Clang and its linker: the kit's own, or an installed LLVM.
         fs::path compiler()
         {
             std::error_code error;
-            for (const fs::path &folder : {kit() / "bin", ps2x::host::environmentPath("ProgramFiles") / "LLVM" / "bin"})
+            std::vector<fs::path> folders{kit() / "bin"};
+#if defined(_WIN32)
+            folders.push_back(ps2x::host::environmentPath("ProgramFiles") / "LLVM" / "bin");
+#else
+            const std::string path = ps2x::host::environmentPath("PATH").string();
+            for (size_t at = 0, end = 0; at < path.size(); at = end + 1u)
             {
-                if (fs::exists(folder / "clang.exe", error) && fs::exists(folder / "lld-link.exe", error))
+                end = std::min(path.find(':', at), path.size());
+                if (end > at)
+                    folders.push_back(path.substr(at, end - at));
+            }
+#endif
+            for (const fs::path &folder : folders)
+            {
+                if (fs::exists(folder / kCompiler, error) && fs::exists(folder / kLinker, error))
                     return folder;
             }
             return {};
@@ -237,7 +277,7 @@ namespace ps2x::build
             }
             if (!hash.add(elf))
                 return {};
-            const uintmax_t clang = fs::file_size(compiler() / "clang.exe", error); // stands for its version
+            const uintmax_t clang = fs::file_size(compiler() / kCompiler, error); // stands for its version
             hash.add(&clang, sizeof(clang));
             char text[32];
             std::snprintf(text, sizeof(text), "%016llx", static_cast<unsigned long long>(hash.value));
@@ -250,6 +290,7 @@ namespace ps2x::build
             return {std::istreambuf_iterator<char>(in), {}};
         }
 
+#if defined(_WIN32)
         struct Handle
         {
             HANDLE value = nullptr;
@@ -284,9 +325,11 @@ namespace ps2x::build
                 m_none = Handle(CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &inherit, OPEN_EXISTING, 0, nullptr));
             }
 
-            Handle start(const fs::path &program, const std::wstring &arguments)
+            Handle start(const fs::path &program, const Words &arguments)
             {
-                std::wstring line = L"\"" + program.native() + L"\" " + arguments;
+                std::wstring line = L"\"" + program.native() + L"\"";
+                for (const Text &word : arguments)
+                    line += L" \"" + word + L"\"";
                 STARTUPINFOW startup{};
                 startup.cb = sizeof(startup);
                 startup.dwFlags = STARTF_USESTDHANDLES;
@@ -308,17 +351,154 @@ namespace ps2x::build
                 return process.value && GetExitCodeProcess(process.value, &code) && code == 0;
             }
 
+            // The first of these that has ended, or -1 after a fifth of a second.
+            static int waitAny(const std::vector<Handle *> &processes)
+            {
+                std::vector<HANDLE> handles;
+                for (const Handle *process : processes)
+                    handles.push_back(process->value);
+                const DWORD which = WaitForMultipleObjects(static_cast<DWORD>(handles.size()), handles.data(), FALSE, 200);
+                return which < WAIT_OBJECT_0 + handles.size() ? static_cast<int>(which - WAIT_OBJECT_0) : -1;
+            }
+
         private:
             Handle m_job, m_log, m_none;
         };
 
-        size_t jobCount()
+        uint64_t freeMemory()
         {
-            const size_t threads = std::max(2u, std::thread::hardware_concurrency()) - 1u;
             MEMORYSTATUSEX memory{};
             memory.dwLength = sizeof(memory);
             GlobalMemoryStatusEx(&memory);
-            return std::clamp<size_t>(static_cast<size_t>(memory.ullAvailPhys / kJobMemory), 1u, std::min<size_t>(threads, MAXIMUM_WAIT_OBJECTS));
+            return memory.ullAvailPhys;
+        }
+
+        constexpr size_t kMaxJobs = MAXIMUM_WAIT_OBJECTS;
+#else
+        // A running program (here in place of Windows' process handle), or an open file.
+        struct Handle
+        {
+            int value = 0;
+            bool program = false, ended = false;
+            int status = -1;
+            Handle() = default;
+            Handle(int number, bool isProgram) : value(std::max(number, 0)), program(isProgram) {}
+            Handle(Handle &&other) noexcept { *this = std::move(other); }
+            Handle &operator=(Handle &&other) noexcept
+            {
+                std::swap(value, other.value);
+                std::swap(program, other.program);
+                std::swap(ended, other.ended);
+                std::swap(status, other.status);
+                return *this;
+            }
+            ~Handle()
+            {
+                if (value && !program)
+                    ::close(value);
+                else if (value && !ended)
+                {
+                    ::kill(value, SIGKILL);
+                    while (::waitpid(value, nullptr, 0) < 0 && errno == EINTR)
+                    {
+                    }
+                }
+            }
+            bool poll()
+            {
+                if (!ended)
+                {
+                    const pid_t got = ::waitpid(value, &status, WNOHANG);
+                    ended = got == value || (got < 0 && errno != EINTR);
+                    if (got < 0)
+                        status = -1;
+                }
+                return ended;
+            }
+        };
+
+        // The programs the build starts: below normal priority, writing to one
+        // log, and gone as soon as their handle or the building thread is.
+        class Programs
+        {
+        public:
+            Programs()
+                : m_log(::open(kLog.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644), false), m_none(::open("/dev/null", O_RDONLY | O_CLOEXEC), false)
+            {
+            }
+
+            Handle start(const fs::path &program, const Words &arguments)
+            {
+                const std::string folder = fs::absolute(kWork).string();
+                std::vector<char *> argv{const_cast<char *>(program.c_str())};
+                for (const Text &word : arguments)
+                    argv.push_back(const_cast<char *>(word.c_str()));
+                argv.push_back(nullptr);
+                const pid_t parent = ::getpid();
+                const pid_t child = ::fork();
+                if (child < 0)
+                    return {};
+                if (child == 0)
+                {
+                    // Only what is safe after a fork from a program with threads.
+                    ::prctl(PR_SET_PDEATHSIG, SIGKILL);
+                    if (::getppid() != parent || ::chdir(folder.c_str()) != 0)
+                        ::_exit(127);
+                    ::setpriority(PRIO_PROCESS, 0, 10);
+                    ::dup2(m_none.value, 0);
+                    ::dup2(m_log.value, 1);
+                    ::dup2(m_log.value, 2);
+                    ::execv(program.c_str(), argv.data());
+                    ::_exit(127);
+                }
+                return Handle(child, true);
+            }
+
+            static bool succeeded(const Handle &process)
+            {
+                return process.value && process.ended && WIFEXITED(process.status) && WEXITSTATUS(process.status) == 0;
+            }
+
+            // The first of these that has ended, or -1 after a fifth of a second.
+            static int waitAny(const std::vector<Handle *> &processes)
+            {
+                for (int i = 0; i < 20; ++i)
+                {
+                    for (size_t at = 0; at < processes.size(); ++at)
+                    {
+                        if (processes[at]->poll())
+                            return static_cast<int>(at);
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                }
+                return -1;
+            }
+
+        private:
+            Handle m_log, m_none;
+        };
+
+        uint64_t freeMemory()
+        {
+            std::ifstream in("/proc/meminfo");
+            std::string name;
+            uint64_t kilobytes = 0;
+            while (in >> name >> kilobytes)
+            {
+                if (name == "MemAvailable:")
+                    return kilobytes << 10;
+                in.ignore(64, '\n');
+            }
+            return 0;
+        }
+
+        constexpr size_t kMaxJobs = 64;
+#endif
+
+        size_t jobCount()
+        {
+            const size_t threads = std::max(2u, std::thread::hardware_concurrency()) - 1u;
+            return std::clamp<size_t>(static_cast<size_t>(freeMemory() / kJobMemory), 1u, std::min<size_t>(threads, kMaxJobs));
         }
 
         // The kit's settings, for the copy of the disc's program in the work folder.
@@ -372,11 +552,17 @@ namespace ps2x::build
         }
         fs::create_directories(kFolder, ec);
         // One build at a time in this folder; gone with this function, however it ends.
+#if defined(_WIN32)
         const Handle lock(CreateFileW((kFolder / "lock").c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_FLAG_DELETE_ON_CLOSE, nullptr));
-        if (!lock.value)
+        const bool locked = lock.value != nullptr, busy = !locked && GetLastError() == ERROR_SHARING_VIOLATION;
+#else
+        const Handle lock(::open((kFolder / "lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644), false);
+        const bool locked = lock.value && ::flock(lock.value, LOCK_EX | LOCK_NB) == 0, busy = lock.value && !locked;
+#endif
+        if (!locked)
         {
-            error = GetLastError() == ERROR_SHARING_VIOLATION ? "Another Kuzo is preparing the game right now. Wait for it to finish."
-                                                              : "Kuzo can't write to " + fs::absolute(kFolder, ec).string() + ".";
+            error = busy ? "Another Kuzo is preparing the game right now. Wait for it to finish."
+                         : "Kuzo can't write to " + fs::absolute(kFolder, ec).string() + ".";
             return Result::Failed;
         }
         fs::remove(kVersion, ec);
@@ -391,7 +577,7 @@ namespace ps2x::build
                 // A program that was just ended may hold its files for a moment.
                 std::error_code e;
                 for (int i = 0; i < 50 && (fs::remove_all(kWork, e), fs::exists(kWork, e)); ++i)
-                    Sleep(100);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
             }
         } cleanup;
         if (const fs::space_info space = fs::space(kFolder, ec); !ec && space.available < kSpace)
@@ -403,11 +589,11 @@ namespace ps2x::build
 
         Programs programs;
         // Waits for one program, reporting between `from` and `to` while it runs.
-        auto runOne = [&](const fs::path &path, const std::wstring &arguments, double from, double to, double seconds, const char *text)
+        auto runOne = [&](const fs::path &path, const Words &arguments, double from, double to, double seconds, const char *text)
         {
-            const Handle process = programs.start(path, arguments);
+            Handle process = programs.start(path, arguments);
             const auto begun = std::chrono::steady_clock::now();
-            while (process.value && WaitForSingleObject(process.value, 200) == WAIT_TIMEOUT)
+            while (process.value && Programs::waitAny({&process}) < 0)
             {
                 const double gone = std::chrono::duration<double>(std::chrono::steady_clock::now() - begun).count() / seconds;
                 if (!report(from + (to - from) * gone / (1.0 + gone), text))
@@ -427,7 +613,7 @@ namespace ps2x::build
             error = "Kuzo can't write to " + fs::absolute(kWork, ec).string() + ".";
             return Result::Failed;
         }
-        if (const Result result = runOne(kit() / "ps2_recomp.exe", L"config.toml", 0.0, 0.15, 25.0, kReading); result != Result::Done)
+        if (const Result result = runOne(kit() / kRecompiler, words({"config.toml"}), 0.0, 0.15, 25.0, kReading); result != Result::Done)
         {
             error = "The game's code couldn't be translated." + logHint;
             return result;
@@ -446,10 +632,16 @@ namespace ps2x::build
         for (const Unit &unit : units)
             total += unit.size;
 
-        const std::wstring flags = L"-c -O2 -std=c++20 --target=x86_64-pc-windows-msvc -march=x86-64-v3 -ffp-contract=off -fno-math-errno"
-                                   L" -fno-strict-aliasing -funwind-tables -fms-extensions -fno-ident -w -nostdinc++ -nostdlibinc"
-                                   L" -D__MM_MALLOC_H -DPS2X_GAME_LIBRARY -I\"" +
-                                   (kit() / "include").native() + L"\" ";
+        Words flags = words({"-c", "-O2", "-std=c++20", "-march=x86-64-v3", "-ffp-contract=off", "-fno-math-errno",
+                             "-fno-strict-aliasing", "-funwind-tables", "-fms-extensions", "-fno-ident", "-w", "-nostdinc++", "-nostdlibinc",
+                             "-D__MM_MALLOC_H", "-DPS2X_GAME_LIBRARY"});
+#if defined(_WIN32)
+        for (const Text &word : words({"--target=x86_64-pc-windows-msvc"}))
+#else
+        for (const Text &word : words({"--target=x86_64-unknown-linux-gnu", "-fPIC", "-fvisibility=hidden", "-fno-stack-protector", "-fcf-protection=none"}))
+#endif
+            flags.push_back(word);
+        flags.push_back(words({"-I"})[0] + (kit() / "include").native());
         struct Job
         {
             Handle process;
@@ -460,9 +652,12 @@ namespace ps2x::build
         const size_t jobs = jobCount();
         auto compile = [&](size_t unit)
         {
-            const std::wstring name = units[unit].path.stem().native();
-            running.push_back({programs.start(tools / "clang.exe", flags + name + L".cpp -o obj/" + name + L".obj"), unit});
-            return running.back().process.value != nullptr;
+            const std::string name = units[unit].path.stem().string();
+            Words arguments = flags;
+            for (const Text &word : words({(name + ".cpp").c_str(), "-o", ("obj/" + name + ".obj").c_str()}))
+                arguments.push_back(word);
+            running.push_back({programs.start(tools / kCompiler, arguments), unit});
+            return static_cast<bool>(running.back().process.value);
         };
         auto compileAll = [&](std::vector<size_t> queue, size_t width, std::vector<size_t> &failed)
         {
@@ -479,13 +674,12 @@ namespace ps2x::build
                 }
                 if (running.empty())
                     continue;
-                std::vector<HANDLE> handles;
-                for (const Job &job : running)
-                    handles.push_back(job.process.value);
-                const DWORD which = WaitForMultipleObjects(static_cast<DWORD>(handles.size()), handles.data(), FALSE, 200);
-                if (which < WAIT_OBJECT_0 + handles.size())
+                std::vector<Handle *> handles;
+                for (Job &job : running)
+                    handles.push_back(&job.process);
+                if (const int which = Programs::waitAny(handles); which >= 0)
                 {
-                    const size_t index = which - WAIT_OBJECT_0;
+                    const size_t index = static_cast<size_t>(which);
                     if (Programs::succeeded(running[index].process))
                         done += units[running[index].unit].size;
                     else
@@ -512,16 +706,20 @@ namespace ps2x::build
         constexpr const char *kLinking = "Putting it together";
         {
             std::ofstream list(kWork / "link.rsp", std::ios::binary);
-            list << "/dll /noentry /nodefaultlib /nologo /machine:x64 /out:kuzo_game.dll /noimplib /opt:ref /opt:noicf\n";
+#if defined(_WIN32)
+            list << "/dll /noentry /nodefaultlib /nologo /machine:x64 /out:" << kLibraryName << " /noimplib /opt:ref /opt:noicf\n";
+#else
+            list << "-shared -nostdlib -m elf_x86_64 -o " << kLibraryName << " --eh-frame-hdr --gc-sections --no-undefined -z noexecstack --build-id=none\n";
+#endif
             for (const Unit &unit : units)
                 list << "obj/" << unit.path.stem().string() << ".obj\n";
         }
-        if (const Result result = runOne(tools / "lld-link.exe", L"@link.rsp", 0.97, 1.0, 5.0, kLinking); result != Result::Done)
+        if (const Result result = runOne(tools / kLinker, words({"@link.rsp"}), 0.97, 1.0, 5.0, kLinking); result != Result::Done)
         {
             error = "The game couldn't be put together." + logHint;
             return result;
         }
-        fs::rename(kWork / "kuzo_game.dll", kLibrary, ec);
+        fs::rename(kWork / kLibraryName, kLibrary, ec);
         if (ec)
         {
             error = "Kuzo can't write to " + fs::absolute(kLibrary, ec).string() + ". Close the game if it is still running.";
@@ -540,11 +738,19 @@ namespace ps2x::build
     bool load(std::string &error)
     {
         std::error_code ec;
+#if defined(_WIN32)
         const HMODULE library = LoadLibraryW(fs::absolute(kLibrary, ec).c_str());
         const auto entriesOf = library ? reinterpret_cast<Ps2GameLibraryEntries>(GetProcAddress(library, PS2_GAME_LIBRARY_EXPORT)) : nullptr;
+        const std::string reason = entriesOf ? "" : "error " + std::to_string(GetLastError());
+#else
+        void *const library = dlopen(fs::absolute(kLibrary, ec).c_str(), RTLD_NOW | RTLD_LOCAL);
+        const auto entriesOf = library ? reinterpret_cast<Ps2GameLibraryEntries>(dlsym(library, PS2_GAME_LIBRARY_EXPORT)) : nullptr;
+        const char *const problem = entriesOf ? nullptr : dlerror();
+        const std::string reason = problem ? problem : "";
+#endif
         if (!entriesOf)
         {
-            error = "The game's library can't be loaded (error " + std::to_string(GetLastError()) + ").";
+            error = "The game's library can't be loaded (" + reason + ").";
             return false;
         }
 

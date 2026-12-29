@@ -32,6 +32,10 @@ function(EnableFastReleaseMode TargetName)
                 >
             )
         endif()
+    elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
+        # The same as above: AVX2, and arithmetic as written. a * b + c stays two
+        # roundings, which the VU code counts on.
+        target_compile_options(${TargetName} PRIVATE -march=x86-64-v3 -ffp-contract=off)
     endif()
 
     if(IPO_SUPPORTED)

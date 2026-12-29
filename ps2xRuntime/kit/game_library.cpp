@@ -26,9 +26,14 @@ void ps2xVu0MacroFlags(R5900Context *ctx, __m128 result, uint32_t dest)
 
 extern "C"
 {
+#if defined(_WIN32)
     int _fltused = 0;
+#define PS2_KIT_EXPORT __declspec(dllexport)
+#else
+#define PS2_KIT_EXPORT __attribute__((visibility("default")))
+#endif
 
-    __declspec(dllexport) const Ps2GameEntry *kuzoGameEntries(const Ps2GameHost *host, uint32_t *count)
+    PS2_KIT_EXPORT const Ps2GameEntry *kuzoGameEntries(const Ps2GameHost *host, uint32_t *count)
     {
 #define PS2_KIT_COUNT(name) +1u
         constexpr uint32_t syscallCount = 0u PS2_SYSCALL_LIST(PS2_KIT_COUNT);
@@ -66,6 +71,7 @@ extern "C"
     }
 }
 
+#if defined(_WIN32)
 // Touches each page of a large stack frame in order. The size is in rax; no
 // register may change.
 __asm__(".globl __chkstk\n"
@@ -86,3 +92,4 @@ __asm__(".globl __chkstk\n"
         "  popq %rax\n"
         "  popq %rcx\n"
         "  ret\n");
+#endif

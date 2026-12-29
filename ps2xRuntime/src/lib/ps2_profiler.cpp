@@ -335,16 +335,35 @@ void ps2xProfilerStop()
         g_sampler.join();
 }
 
+#endif // _WIN32: the sampling profiler
+
+#if defined(_WIN32) || (defined(__linux__) && !defined(__ANDROID__) && defined(__x86_64__))
 #include <fstream>
 #include <mutex>
+#if defined(_WIN32)
 #include <intrin.h>
+#else
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <ctime>
+#include <pthread.h>
+#include <x86intrin.h>
+#endif
 #include "runtime/ps2_settings.h"
 
 namespace ps2xperf
 {
     namespace
     {
+#if defined(_WIN32)
         std::atomic<HANDLE> g_threads[kStages]{};
+#else
+        std::atomic<bool> g_registered[kStages]{};
+        clockid_t g_clocks[kStages]{};
+#endif
         uint64_t g_lastCycles[kStages]{};
         std::atomic<uint64_t> g_spin{0u};
         std::atomic<double> g_gpuNs{0.0};
@@ -354,10 +373,15 @@ namespace ps2xperf
 
     void registerThread(Stage stage)
     {
+#if defined(_WIN32)
         HANDLE handle = nullptr;
         DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &handle,
                         THREAD_QUERY_LIMITED_INFORMATION, FALSE, 0);
         g_threads[stage].store(handle, std::memory_order_release);
+#else
+        if (!g_registered[stage].load(std::memory_order_acquire) && pthread_getcpuclockid(pthread_self(), &g_clocks[stage]) == 0)
+            g_registered[stage].store(true, std::memory_order_release);
+#endif
     }
 
     void addSpin(uint64_t tsc) { g_spin.fetch_add(tsc, std::memory_order_relaxed); }
@@ -391,12 +415,22 @@ namespace ps2xperf
         const uint64_t spin = g_spin.exchange(0u, std::memory_order_relaxed);
         for (int stage = 0; stage < kStages; ++stage)
         {
+#if defined(_WIN32)
             const HANDLE thread = g_threads[stage].load(std::memory_order_acquire);
             ULONG64 cycles = 0u;
             if (!thread || !QueryThreadCycleTime(thread, &cycles))
                 continue;
+#else
+            timespec cpuTime{};
+            if (!g_registered[stage].load(std::memory_order_acquire) || clock_gettime(g_clocks[stage], &cpuTime) != 0)
+                continue;
+            const uint64_t cycles = static_cast<uint64_t>(cpuTime.tv_sec) * 1000000000ull + static_cast<uint64_t>(cpuTime.tv_nsec); // ns so far
+#endif
             uint64_t used = cycles - g_lastCycles[stage];
             g_lastCycles[stage] = cycles;
+#if !defined(_WIN32)
+            used = static_cast<uint64_t>(static_cast<double>(used) / 1.0e6 / msPerCycle);
+#endif
             if (stage == kGsDraw)
                 used -= std::min(used, spin);
             next.stageMs[stage] = static_cast<double>(used) * msPerCycle / count;
@@ -447,7 +481,9 @@ namespace ps2xperf
     Snapshot get() { return {}; }
 }
 
+#endif
+
+#if !defined(_WIN32)
 void ps2xProfilerStart(uint64_t (*)(void *), void *) {}
 void ps2xProfilerStop() {}
-
 #endif

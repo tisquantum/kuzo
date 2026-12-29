@@ -54,7 +54,9 @@ namespace ps2x::host
     std::vector<std::filesystem::path> arguments(int argc, char *argv[]);
     // Without a console or a redirect, output goes to a new file in `folder`.
     void logTo(const char *folder);
-    std::filesystem::path pickDiscImage(); // empty: cancelled
+    // Empty: cancelled. False when this system has no window for picking a file.
+    bool pickDiscImage(std::filesystem::path &picked);
+    std::filesystem::path systemFont(bool bold); // for the launcher; empty when there is none
     void openFolder(const std::filesystem::path &folder);
     void showMessage(const std::string &text);
 }

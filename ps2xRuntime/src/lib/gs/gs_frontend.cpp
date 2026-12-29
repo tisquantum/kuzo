@@ -1125,7 +1125,7 @@ void GS::latchHostPresentationFrame()
     if (!haveRequest)
         return;
 
-#if defined(_WIN32)
+#if defined(_WIN32) || defined(PS2X_X11)
     // PS2X_GS_GPU_PRESENT=0 keeps GPU drawing but presents through the
     // backend's full display path (PMODE merge, both read circuits).
     static const bool s_gpuPresent = []()

@@ -220,8 +220,11 @@ IopPump &iopPump()
 #define EM_MIPS 8            // MIPS architecture
 #define PT_LOAD 1            // Loadable segment
 
-#if defined(_WIN32)
+#if defined(_WIN32) || defined(PS2X_X11)
 double ps2xDisplayAspect(); // gs_vk.cpp
+#endif
+#if defined(PS2X_X11)
+extern "C" unsigned long glfwGetX11Window(void *window); // in raylib
 #endif
 
 static constexpr int FB_WIDTH = 640;
@@ -1106,7 +1109,7 @@ bool PS2Runtime::initialize(const char *title)
 #else
         SetConfigFlags(FLAG_WINDOW_RESIZABLE);
         int windowWidth = HOST_WINDOW_WIDTH;
-#if defined(_WIN32)
+#if defined(_WIN32) || defined(PS2X_X11)
         // A wider display aspect (PS2X_ASPECT) opens a window of that shape.
         windowWidth = std::max(windowWidth, static_cast<int>(HOST_WINDOW_HEIGHT * ps2xDisplayAspect() + 0.5));
 #endif
@@ -1117,7 +1120,12 @@ bool PS2Runtime::initialize(const char *title)
         ps2x::sound::start();
 #endif
         SetTargetFPS(0);
+#if defined(PS2X_X11)
+        // raylib hands out GLFW's window here.
+        GsGpuSetHostWindow(reinterpret_cast<void *>(static_cast<uintptr_t>(glfwGetX11Window(GetWindowHandle()))));
+#else
         GsGpuSetHostWindow(GetWindowHandle());
+#endif
         if (m_debugUiInitCallback)
         {
             m_debugUiInitCallback(*this, m_debugUiUserData);
@@ -3262,7 +3270,7 @@ void PS2Runtime::run()
         }
         if (overlay && overlayTex.id != 0)
         {
-#if defined(_WIN32)
+#if defined(_WIN32) || defined(PS2X_X11)
             const float aspect = static_cast<float>(ps2xDisplayAspect());
 #else
             const float aspect = 4.0f / 3.0f;

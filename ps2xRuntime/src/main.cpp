@@ -2820,6 +2820,19 @@ namespace
     }
 }
 
+#if defined(PS2X_X11)
+extern "C" int XInitThreads(); // X11/Xlib.h has names raylib uses too
+#endif
+
+[[maybe_unused]] static void setEnvironment(const char *name, const char *value)
+{
+#if defined(_WIN32)
+    _putenv_s(name, value);
+#else
+    setenv(name, value, 1);
+#endif
+}
+
 // PS2X_GS_REPLAY=<capture dir> replays a PS2X_GS_CAPTURE recording through a
 // standalone GS instead of booting the game. PS2X_GS_GPU picks the raster
 // (Vulkan by default, 0 for the CPU reference); presentation always uses the
@@ -2828,12 +2841,12 @@ namespace
 // n input events and writes the frame as it stands (for bisecting a draw).
 static int runGsReplay(const std::filesystem::path &dir)
 {
-#if defined(_WIN32)
-    _putenv_s("PS2X_GS_GPU_PRESENT", "0");
+#if defined(_WIN32) || defined(PS2X_X11)
+    setEnvironment("PS2X_GS_GPU_PRESENT", "0");
     // The capture holds the raw GS stream; the Kri layer filter would drop
     // scene draws a second time.
     if (!std::getenv("PS2X_KRI_RAW"))
-        _putenv_s("PS2X_KRI_RAW", "1");
+        setEnvironment("PS2X_KRI_RAW", "1");
 #endif
     const char *gpuEnv = std::getenv("PS2X_GS_GPU");
     const std::string tag = (gpuEnv && gpuEnv[0] == '0') ? "cpu" : "gpu";
@@ -3032,10 +3045,13 @@ int main(int argc, char *argv[])
     redirectStdioToLogcat();
 #endif
     setupTerminateLogger();
+#if defined(PS2X_X11)
+    XInitThreads();
+#endif
 
     try
     {
-#if defined(_WIN32)
+#if defined(_WIN32) || defined(PS2X_X11)
         const ps2x::launch::Options options = ps2x::launch::parse(argc, argv);
         ps2x::launch::Game game;
         if (options.help || !options.error.empty())
@@ -3074,7 +3090,7 @@ int main(int argc, char *argv[])
                 ps2x::launch::rememberGame(options.game);
             if (const char *mode = std::getenv("RECOMPLAUNCHER_MODE"); mode && std::strcmp(mode, "bigpicture") == 0)
             {
-                _putenv_s("PS2X_FULLSCREEN", "1");
+                setEnvironment("PS2X_FULLSCREEN", "1");
             }
         }
         std::filesystem::path pathObj = options.elf.empty() ? game.elf : getExecutablePath(argc, argv);
@@ -3100,14 +3116,14 @@ int main(int argc, char *argv[])
             windowTitle += elfName;
         }
 
-#if defined(_WIN32)
+#if defined(_WIN32) || defined(PS2X_X11)
         // What Kri runs best with; the environment still wins.
         if (normalizedId == "SCUS-97140")
         {
             for (const char *name : {"PS2X_GS_PIPELINE", "PS2X_ASYNC_XFER", "PS2X_KRI_RAW"})
             {
                 if (!std::getenv(name))
-                    _putenv_s(name, "1");
+                    setEnvironment(name, "1");
             }
         }
 #endif
@@ -3140,7 +3156,7 @@ int main(int argc, char *argv[])
             },
             &hostUi);
 #endif
-#if defined(_WIN32)
+#if defined(_WIN32) || defined(PS2X_X11)
         if (std::string error; ps2x::build::needed() && !ps2x::build::load(error))
         {
             std::cerr << error << std::endl;
@@ -3160,7 +3176,7 @@ int main(int argc, char *argv[])
             return 1;
         }
 
-#if defined(_WIN32)
+#if defined(_WIN32) || defined(PS2X_X11)
         if (!game.image.empty())
         {
             PS2Runtime::IoPaths paths = PS2Runtime::getIoPaths();

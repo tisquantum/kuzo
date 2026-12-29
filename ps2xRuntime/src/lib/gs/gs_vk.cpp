@@ -1,5 +1,6 @@
-#if defined(_WIN32)
+#if defined(_WIN32) || defined(PS2X_X11)
 
+#if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
@@ -73,6 +74,61 @@ namespace
         return true;
     }();
 }
+#else
+#include <X11/Xlib.h>
+#include <X11/Xutil.h>
+#define VK_USE_PLATFORM_XLIB_KHR
+#define VOLK_IMPLEMENTATION
+#include "volk.h"
+// Xlib's macros take names used below and in the C++ library.
+#undef None
+#undef Bool
+#undef Status
+#undef Success
+#undef Always
+#undef True
+#undef False
+#include <csignal>
+#include <cstdio>
+#include <cstdlib>
+#include <execinfo.h>
+#include <initializer_list>
+#include <unistd.h>
+
+namespace
+{
+    // The faulting thread's stack goes into the log. PS2X_CRASH_TRACE=0: off.
+    void crashTrace(int number)
+    {
+        static volatile sig_atomic_t once = 0;
+        if (!once)
+        {
+            once = 1;
+            char line[64];
+            const int size = std::snprintf(line, sizeof(line), "[crash] signal %d\n", number);
+            (void)!write(STDERR_FILENO, line, static_cast<size_t>(size));
+            void *frames[48];
+            backtrace_symbols_fd(frames, backtrace(frames, 48), STDERR_FILENO);
+        }
+        raise(number); // the default action, since the handler is gone (SA_RESETHAND)
+    }
+
+    const bool g_crashTraceInstalled = []()
+    {
+        const char *value = std::getenv("PS2X_CRASH_TRACE");
+        if (value && value[0] == '0')
+            return false;
+        void *frame[1];
+        backtrace(frame, 1); // loads what it needs now, not in the handler
+        struct sigaction action{};
+        action.sa_handler = crashTrace;
+        action.sa_flags = static_cast<int>(SA_RESETHAND | SA_NODEFER);
+        for (const int number : {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT})
+            sigaction(number, &action, nullptr);
+        return true;
+    }();
+}
+#endif
 
 #include "runtime/gs/gs_gpu.h"
 #include "runtime/ps2_settings.h"
@@ -423,8 +479,7 @@ public:
             }
             reap();
             destroySwapchain();
-            if (child)
-                DestroyWindow(child);
+            destroyChild();
             for (Target &slot : targets)
                 destroyTarget(slot);
             for (Texture &slot : textures)
@@ -568,7 +623,7 @@ public:
         VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
         app.pApplicationName = "PS2Recomp";
         app.apiVersion = VK_API_VERSION_1_2;
-        const char *instanceExt[] = {VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_WIN32_SURFACE_EXTENSION_NAME};
+        const char *instanceExt[] = {VK_KHR_SURFACE_EXTENSION_NAME, kSurfaceExtension};
         VkInstanceCreateInfo instanceInfo{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
         instanceInfo.pApplicationInfo = &app;
         instanceInfo.enabledExtensionCount = 2;
@@ -1313,15 +1368,13 @@ public:
                 ++skips;
                 std::fprintf(stderr, "gs vulkan present skip fbp=%u %ux%u parent=%p\n", fbp, width, height, parentWindow);
             }
-            if (child)
-                ShowWindow(child, SW_HIDE);
+            showChild(false);
             return false;
         }
-        auto *parent = static_cast<HWND>(parentWindow);
+        const NativeWindow parent = nativeWindow(parentWindow);
         if (GsGpuOverlayActive())
         {
-            if (child)
-                ShowWindow(child, SW_HIDE);
+            showChild(false);
             if (!target->colorImage.view)
                 return false;
             if (target->storageAhead && !unpackColor(*target))
@@ -1330,9 +1383,9 @@ public:
             return postOverlayFrame(*target, std::min(width, target->width) * target->scale,
                                     std::min(height, target->height) * target->scale);
         }
-        if (!ensureChild(parent) || !ensureSwapchain(child))
+        if (!ensureChild(parent) || !ensureSwapchain())
             return false;
-        ShowWindow(child, SW_SHOW);
+        showChild(true);
         if (!target->colorImage.view)
             return false;
         if (target->storageAhead && !unpackColor(*target))
@@ -1837,7 +1890,19 @@ private:
     uint64_t rejects = 0;
     uint32_t syncs = 0;
     int rejectLogs = 0;
-    HWND child = nullptr;
+    // The window inside the host's that the swapchain draws into.
+#if defined(_WIN32)
+    using NativeWindow = HWND;
+    static constexpr const char *kSurfaceExtension = VK_KHR_WIN32_SURFACE_EXTENSION_NAME;
+    static NativeWindow nativeWindow(void *window) { return static_cast<HWND>(window); }
+#else
+    using NativeWindow = Window;
+    static constexpr const char *kSurfaceExtension = VK_KHR_XLIB_SURFACE_EXTENSION_NAME;
+    static NativeWindow nativeWindow(void *window) { return static_cast<Window>(reinterpret_cast<uintptr_t>(window)); }
+    Display *display = nullptr; // a connection only the renderer uses
+    bool childShown = false;
+#endif
+    NativeWindow child{};
     VkSurfaceKHR surface = VK_NULL_HANDLE;
     VkSwapchainKHR swapchain = VK_NULL_HANDLE;
     VkExtent2D swapExtent{};
@@ -3051,6 +3116,35 @@ private:
         return rasterDummy.view != VK_NULL_HANDLE;
     }
 
+#if defined(_WIN32)
+    void showChild(bool show)
+    {
+        if (child)
+            ShowWindow(child, show ? SW_SHOW : SW_HIDE);
+    }
+
+    void destroyChild()
+    {
+        if (child)
+            DestroyWindow(child);
+        child = nullptr;
+    }
+
+    VkExtent2D childSize() const
+    {
+        RECT rect{};
+        GetClientRect(child, &rect);
+        return {static_cast<uint32_t>(std::max(1L, rect.right - rect.left)), static_cast<uint32_t>(std::max(1L, rect.bottom - rect.top))};
+    }
+
+    bool createSurface()
+    {
+        VkWin32SurfaceCreateInfoKHR surfaceInfo{VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR};
+        surfaceInfo.hinstance = GetModuleHandleW(nullptr);
+        surfaceInfo.hwnd = child;
+        return !failed(vkCreateWin32SurfaceKHR(instance, &surfaceInfo, nullptr, &surface), "surface");
+    }
+
     bool ensureChild(HWND parent)
     {
         RECT rect{};
@@ -3082,6 +3176,84 @@ private:
         }
         return true;
     }
+#else
+    void showChild(bool show)
+    {
+        if (!child || show == childShown)
+            return;
+        if (show)
+            XMapWindow(display, child);
+        else
+            XUnmapWindow(display, child);
+        XSync(display, 0);
+        childShown = show;
+    }
+
+    void destroyChild()
+    {
+        if (child)
+            XDestroyWindow(display, child);
+        child = 0;
+        childShown = false;
+        if (display)
+            XCloseDisplay(display);
+        display = nullptr;
+    }
+
+    VkExtent2D childExtent{1u, 1u};
+    VkExtent2D childSize() const { return childExtent; }
+
+    bool createSurface()
+    {
+        VkXlibSurfaceCreateInfoKHR surfaceInfo{VK_STRUCTURE_TYPE_XLIB_SURFACE_CREATE_INFO_KHR};
+        surfaceInfo.dpy = display;
+        surfaceInfo.window = child;
+        return !failed(vkCreateXlibSurfaceKHR(instance, &surfaceInfo, nullptr, &surface), "surface");
+    }
+
+    bool ensureChild(Window parent)
+    {
+        if (!display)
+        {
+            display = XOpenDisplay(nullptr);
+            if (!display)
+            {
+                std::fprintf(stderr, "gs vulkan: no X display\n");
+                return false;
+            }
+            // Xlib ends the program on any error, such as a window closing
+            // while a frame is on its way to it.
+            XSetErrorHandler([](Display *, XErrorEvent *event)
+                             {
+                static std::atomic<int> logged{0};
+                if (logged.fetch_add(1) < 8)
+                    std::fprintf(stderr, "x11: error %d on request %d.%d\n", event->error_code, event->request_code, event->minor_code);
+                return 0; });
+        }
+        XWindowAttributes size{};
+        if (!XGetWindowAttributes(display, parent, &size))
+            return false;
+        const VkExtent2D wanted{static_cast<uint32_t>(std::max(1, size.width)), static_cast<uint32_t>(std::max(1, size.height))};
+        if (!child)
+        {
+            // It asks for no input, so all of that goes on to the host's window.
+            XSetWindowAttributes attributes{};
+            attributes.background_pixel = BlackPixel(display, DefaultScreen(display));
+            child = XCreateWindow(display, parent, 0, 0, wanted.width, wanted.height, 0, CopyFromParent, InputOutput,
+                                  nullptr, CWBackPixel, &attributes);
+            XSync(display, 0);
+            childExtent = wanted;
+            return child != 0;
+        }
+        if (wanted.width != childExtent.width || wanted.height != childExtent.height)
+        {
+            XResizeWindow(display, child, wanted.width, wanted.height);
+            XSync(display, 0);
+            childExtent = wanted;
+        }
+        return true;
+    }
+#endif
 
     void destroySwapchain()
     {
@@ -3106,19 +3278,13 @@ private:
         surface = VK_NULL_HANDLE;
     }
 
-    bool ensureSwapchain(HWND hwnd)
+    bool ensureSwapchain()
     {
-        RECT rect{};
-        GetClientRect(hwnd, &rect);
-        const uint32_t w = static_cast<uint32_t>(std::max(1L, rect.right - rect.left));
-        const uint32_t h = static_cast<uint32_t>(std::max(1L, rect.bottom - rect.top));
+        const auto [w, h] = childSize();
         if (swapchain && swapExtent.width == w && swapExtent.height == h)
             return true;
         destroySwapchain();
-        VkWin32SurfaceCreateInfoKHR surfaceInfo{VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR};
-        surfaceInfo.hinstance = GetModuleHandleW(nullptr);
-        surfaceInfo.hwnd = hwnd;
-        if (failed(vkCreateWin32SurfaceKHR(instance, &surfaceInfo, nullptr, &surface), "surface"))
+        if (!createSurface())
             return false;
         VkBool32 supported = VK_FALSE;
         vkGetPhysicalDeviceSurfaceSupportKHR(physical, queueFamily, surface, &supported);
@@ -4830,7 +4996,7 @@ std::unique_ptr<GsGpuRaster> CreateVulkanGsRaster()
 
 #else
 
-// The Vulkan renderer is Windows only so far.
+// No Vulkan renderer on this system.
 void ps2xSetPresentAspectOverride(double) {}
 
 #endif

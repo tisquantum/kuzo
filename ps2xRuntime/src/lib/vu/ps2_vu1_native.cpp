@@ -25,6 +25,13 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#define VU_NATIVE_ABI
+#define PS2X_VU_NATIVE 1
+#elif defined(__linux__) && defined(__x86_64__)
+#include <sys/mman.h>
+// The generated code takes its arguments and keeps registers as Windows does.
+#define VU_NATIVE_ABI __attribute__((ms_abi))
+#define PS2X_VU_NATIVE 1
 #endif
 
 
@@ -3680,7 +3687,7 @@ namespace
         as.epilogue();
     }
 
-#if defined(_WIN32)
+#if defined(PS2X_VU_NATIVE)
     // Bumped whenever a cache entry is compiled, revalidated or cleared, so a
     // fused chain only re-checks its blocks after something changed.
     uint64_t g_entryChanges = 0u;
@@ -3714,7 +3721,7 @@ namespace
         uint32_t reject = 0u;
         uint32_t cap = 0u;
         ReadProfile reads;
-        using Fn = void (*)(VU1State *, VuNativeIo *);
+        using Fn = void(VU_NATIVE_ABI *)(VU1State *, VuNativeIo *);
         Fn fn = nullptr;
         // Successor already proven for this block's own tails. Idle and kick
         // are separate: a live PATH1 copy shortens the next block.
@@ -3859,7 +3866,12 @@ namespace
         {
             Cache *created = new Cache();
             created->size = 32u << 20;
+#if defined(_WIN32)
             created->arena = static_cast<uint8_t *>(VirtualAlloc(nullptr, created->size, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+#else
+            void *const arena = mmap(nullptr, created->size, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            created->arena = arena == MAP_FAILED ? nullptr : static_cast<uint8_t *>(arena);
+#endif
             if (g_vuJitArenaBegin == 0u && created->arena != nullptr)
             {
                 g_vuJitArenaBegin = reinterpret_cast<uintptr_t>(created->arena);
@@ -3976,7 +3988,9 @@ namespace
         }
         uint8_t *dest = storage.arena + aligned;
         std::memcpy(dest, as.data(), bytes);
+#if defined(_WIN32)
         FlushInstructionCache(GetCurrentProcess(), dest, bytes);
+#endif
         storage.used = aligned + bytes;
         return reinterpret_cast<Entry::Fn>(dest);
     }
@@ -4898,7 +4912,7 @@ VuNativeResult vu1RunNativeBlock(VU1State &state, const uint8_t *vuCode, uint32_
                                  uint32_t freeFlagSlots, const VuPendingState &pending)
 {
     VuNativeResult result;
-#if !defined(_WIN32)
+#if !defined(PS2X_VU_NATIVE)
     (void)pending;
     (void)state;
     (void)vuCode;

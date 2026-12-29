@@ -15,9 +15,11 @@
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
+#include <future>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 
 namespace
 {
@@ -181,13 +183,16 @@ bool ps2x::launch::showWindow(Game &game, bool playNow)
     io.IniFilename = nullptr;
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableGamepad | ImGuiConfigFlags_NavEnableKeyboard;
     ImFont *text = nullptr, *title = nullptr;
-    const std::string fonts = (ps2x::host::environmentPath("WINDIR") / "Fonts").string();
-    if (FileExists((fonts + "/segoeui.ttf").c_str()))
-        text = io.Fonts->AddFontFromFileTTF((fonts + "/segoeui.ttf").c_str(), 18.0f * scale);
+    if (const std::string font = ps2x::host::systemFont(false).string(); !font.empty())
+        text = io.Fonts->AddFontFromFileTTF(font.c_str(), 18.0f * scale);
     if (!text)
-        text = io.Fonts->AddFontDefault();
-    if (FileExists((fonts + "/seguibl.ttf").c_str()))
-        title = io.Fonts->AddFontFromFileTTF((fonts + "/seguibl.ttf").c_str(), 54.0f * scale);
+    {
+        ImFontConfig config;
+        config.SizePixels = 18.0f * scale;
+        text = io.Fonts->AddFontDefaultVector(&config);
+    }
+    if (const std::string font = ps2x::host::systemFont(true).string(); !font.empty())
+        title = io.Fonts->AddFontFromFileTTF(font.c_str(), 54.0f * scale);
     if (!title)
         title = text;
     rlImGuiEndInitImGui();
@@ -216,8 +221,33 @@ bool ps2x::launch::showWindow(Game &game, bool playNow)
         look();
     };
 
+    // Windows' own dialog keeps this window alive; elsewhere it is another
+    // program, waited for on a thread.
+    std::future<std::pair<bool, std::filesystem::path>> picking;
+    auto startPicking = [&]
+    {
+#if defined(_WIN32)
+        constexpr auto when = std::launch::deferred;
+#else
+        constexpr auto when = std::launch::async;
+#endif
+        picking = std::async(when, []
+                             {
+            std::filesystem::path path;
+            const bool can = ps2x::host::pickDiscImage(path);
+            return std::pair(can, path); });
+    };
+
     while (!play && !quit && !WindowShouldClose())
     {
+        if (picking.valid() && picking.wait_for(std::chrono::seconds(0)) != std::future_status::timeout)
+        {
+            const auto [can, path] = picking.get();
+            if (can)
+                pick(path);
+            else
+                game.message = "This system has no file chooser that Kuzo knows (zenity or kdialog). Drop the .iso on this window.";
+        }
         if (IsFileDropped())
         {
             const FilePathList files = LoadDroppedFiles();
@@ -287,10 +317,10 @@ bool ps2x::launch::showWindow(Game &game, bool playNow)
                 ImGui::TextDisabled("Kuzo has no game files in it. It plays the disc you own.");
             }
             ImGui::Dummy(ImVec2(0, 4.0f * scale));
-            ImGui::BeginDisabled(build.running());
+            ImGui::BeginDisabled(build.running() || picking.valid());
             const ImVec2 half((wide.x - 10.0f * scale) * 0.5f, 42.0f * scale);
             if (game.ok ? ImGui::Button("Use another disc image...", half) : goldButton("Pick your disc image...", half))
-                pick(ps2x::host::pickDiscImage());
+                startPicking();
             ImGui::SameLine(0, 10.0f * scale);
             ImGui::AlignTextToFramePadding();
             ImGui::TextDisabled("or drop the .iso here");

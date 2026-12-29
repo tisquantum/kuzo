@@ -1290,6 +1290,11 @@ struct GsGpuRaster::Impl
 
 std::unique_ptr<GsGpuRaster> GsGpuRaster::Create()
 {
+#if defined(PS2X_X11)
+    const char *env = std::getenv("PS2X_GS_GPU");
+    if (!(env && env[0] == '0'))
+        return CreateVulkanGsRaster();
+#endif
     return nullptr;
 }
 

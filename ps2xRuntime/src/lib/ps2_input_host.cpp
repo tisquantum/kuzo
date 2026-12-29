@@ -140,7 +140,7 @@ namespace ps2x::host
         (void)std::freopen(path.c_str(), "a", stdout);
     }
 
-    std::filesystem::path pickDiscImage()
+    bool pickDiscImage(std::filesystem::path &picked)
     {
         wchar_t path[2048] = L"";
         OPENFILENAMEW dialog{};
@@ -151,7 +151,15 @@ namespace ps2x::host
         dialog.nMaxFile = static_cast<DWORD>(std::size(path));
         dialog.lpstrTitle = L"Your copy of The Mark of Kri (USA)";
         dialog.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_HIDEREADONLY;
-        return GetOpenFileNameW(&dialog) ? std::filesystem::path(path) : std::filesystem::path();
+        picked = GetOpenFileNameW(&dialog) ? std::filesystem::path(path) : std::filesystem::path();
+        return true;
+    }
+
+    std::filesystem::path systemFont(bool bold)
+    {
+        const std::filesystem::path font = environmentPath("WINDIR") / "Fonts" / (bold ? "seguibl.ttf" : "segoeui.ttf");
+        std::error_code error;
+        return std::filesystem::exists(font, error) ? font : std::filesystem::path();
     }
 
     void openFolder(const std::filesystem::path &folder)
@@ -165,7 +173,7 @@ namespace ps2x::host
         MessageBoxW(nullptr, wide.c_str(), L"Kuzo", MB_OK | MB_ICONINFORMATION);
     }
 }
-#else
+#elif !defined(PS2X_X11) // that one is in ps2_input_linux.cpp
 #include <cstdio>
 #include <cstdlib>
 namespace ps2x::host
@@ -188,7 +196,8 @@ namespace ps2x::host
     }
     std::vector<std::filesystem::path> arguments(int argc, char *argv[]) { return {argv, argv + argc}; }
     void logTo(const char *) {}
-    std::filesystem::path pickDiscImage() { return {}; }
+    bool pickDiscImage(std::filesystem::path &) { return false; }
+    std::filesystem::path systemFont(bool) { return {}; }
     void openFolder(const std::filesystem::path &) {}
     void showMessage(const std::string &text) { std::fprintf(stderr, "%s\n", text.c_str()); }
 }
