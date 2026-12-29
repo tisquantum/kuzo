@@ -1,0 +1,165 @@
+{
+  "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
+  "format": 1,
+  "name": "Kuzo",
+  "repo": "tisquantum/kuzo",
+  "inputs": [
+    {
+      "id": "game",
+      "label": "Your disc image (.iso) of The Mark of Kri, USA release, serial SCUS-97140.",
+      "formats": [{ "type": "file", "extensions": ["iso"] }],
+      "check": { "iso9660": "SCUS_971.40", "ids": ["SCUS-97140"] },
+      "dumps": [{ "name": "USA", "size": 2697428992, "crc32": "8eae4899" }]
+    }
+  ],
+  "start": {
+    "program": ["kuzo.exe"],
+    "args": ["--iso={input:game}", "--data={data}"],
+    "opens": "game"
+  },
+  "config": [
+    { "id": "main", "format": "ini", "file": [{ "path": "{data}/ps2x_settings.ini" }] }
+  ],
+  "saves": ["{data}/saves", "{data}/ps2x_settings.ini"],
+  "folders": {
+    "saves": [{ "path": "{data}/saves" }],
+    "logs": [{ "path": "{data}/logs" }],
+    "screenshots": [{ "path": "{data}/screenshots" }]
+  },
+  "exit_codes": {
+    "20": "Your copy of the game wasn't found, or isn't the USA release (SCUS-97140). Pick it again on the game's page."
+  },
+  "settings": [
+    {
+      "id": "resolution", "label": "Resolution", "group": "Display",
+      "help": "What the game draws at. 1x is the PlayStation 2's own. Higher is sharper and needs a faster graphics card.",
+      "choices": [
+        { "label": "1x (original)", "set": { "gs_scale": "1" } },
+        { "label": "2x", "set": { "gs_scale": "2" } },
+        { "label": "3x", "set": { "gs_scale": "3" } },
+        { "label": "4x", "set": { "gs_scale": "4" } },
+        { "label": "5x", "set": { "gs_scale": "5" } },
+        { "label": "6x", "set": { "gs_scale": "6" } },
+        { "label": "8x", "set": { "gs_scale": "8" } }
+      ],
+      "defaults": { "gs_scale": "1" }
+    },
+    {
+      "id": "aspect", "label": "Picture shape", "group": "Display",
+      "help": "Wider shapes show more of the world at the sides.",
+      "choices": [
+        { "label": "4:3 (original)", "set": { "aspect": "1.33333" } },
+        { "label": "16:10", "set": { "aspect": "1.6" } },
+        { "label": "16:9", "set": { "aspect": "1.77778" } },
+        { "label": "21:9", "set": { "aspect": "2.33333" } },
+        { "label": "32:9", "set": { "aspect": "3.55556" } }
+      ],
+      "defaults": { "aspect": "1.33333" }
+    },
+    {
+      "id": "fps", "label": "Frame rate", "group": "Display",
+      "help": "The most frames a second. The game keeps its speed at any setting.",
+      "choices": [
+        { "label": "30", "set": { "fps": "30" } },
+        { "label": "60 (original)", "set": { "fps": "60" } },
+        { "label": "90", "set": { "fps": "90" } },
+        { "label": "120", "set": { "fps": "120" } },
+        { "label": "144", "set": { "fps": "144" } },
+        { "label": "165", "set": { "fps": "165" } },
+        { "label": "240", "set": { "fps": "240" } },
+        { "label": "No limit", "set": { "fps": "1000" } }
+      ],
+      "defaults": { "fps": "60" }
+    },
+    {
+      "id": "fullscreen", "label": "Full screen", "group": "Display",
+      "help": "Alt+Enter switches in the game.",
+      "choices": [
+        { "label": "Off", "set": { "fullscreen": "0" } },
+        { "label": "On", "set": { "fullscreen": "1" } }
+      ],
+      "defaults": { "fullscreen": "0" }
+    },
+    {
+      "id": "flicker", "label": "Flicker filter", "group": "Display", "advanced": true,
+      "help": "Blends each line with the next, as the PlayStation 2 did for TVs. Softer.",
+      "choices": [
+        { "label": "Off", "set": { "flicker_filter": "0" } },
+        { "label": "On (original)", "set": { "flicker_filter": "1" } }
+      ],
+      "defaults": { "flicker_filter": "0" }
+    },
+    {
+      "id": "perf", "label": "Frame rate counter", "group": "Display", "advanced": true,
+      "help": "F3 switches in the game.",
+      "choices": [
+        { "label": "Off", "set": { "show_perf": "0" } },
+        { "label": "Frame rate", "set": { "show_perf": "1" } },
+        { "label": "With stage times", "set": { "show_perf": "2" } }
+      ],
+      "defaults": { "show_perf": "0" }
+    },
+    {
+      "id": "stick", "label": "Right stick", "group": "Controls",
+      "help": "Turn the camera like a modern game (hold L3 to target), or sweep the targeter like the original.",
+      "choices": [
+        { "label": "Targeter (original)", "set": { "modern_camera": "0" } },
+        { "label": "Camera (modern)", "set": { "modern_camera": "1" } }
+      ],
+      "defaults": { "modern_camera": "0" }
+    },
+    {
+      "id": "invert_y", "label": "Invert camera up and down", "group": "Controls",
+      "when": { "modern_camera": "1" },
+      "choices": [
+        { "label": "Off", "set": { "invert_y": "0" } },
+        { "label": "On", "set": { "invert_y": "1" } }
+      ],
+      "defaults": { "invert_y": "0" }
+    },
+    {
+      "id": "buttons", "label": "Button pictures", "group": "Controls",
+      "help": "The buttons shown in menus and over enemies.",
+      "choices": [
+        { "label": "Match my controller", "set": { "prompts": "0" } },
+        { "label": "PlayStation", "set": { "prompts": "1" } },
+        { "label": "Xbox", "set": { "prompts": "2" } },
+        { "label": "Keyboard", "set": { "prompts": "3" } }
+      ],
+      "defaults": { "prompts": "0" }
+    },
+    {
+      "id": "rumble", "label": "Rumble", "group": "Controls",
+      "slider": { "key": "rumble", "min": 0, "max": 1, "step": 0.1, "format": "%g" },
+      "defaults": { "rumble": "1" }
+    },
+    {
+      "id": "volume", "label": "Volume", "group": "Game",
+      "slider": { "key": "volume", "min": 0, "max": 1, "step": 0.1, "format": "%g" },
+      "defaults": { "volume": "1" }
+    },
+    {
+      "id": "intro", "label": "Logos and intro movie", "group": "Game",
+      "choices": [
+        { "label": "Play", "set": { "skip_intro": "0" } },
+        { "label": "Skip", "set": { "skip_intro": "1" } }
+      ],
+      "defaults": { "skip_intro": "0" }
+    },
+    {
+      "id": "movies", "label": "Story movies before levels", "group": "Game",
+      "choices": [
+        { "label": "Play", "set": { "skip_level_movies": "0" } },
+        { "label": "Skip", "set": { "skip_level_movies": "1" } }
+      ],
+      "defaults": { "skip_level_movies": "0" }
+    }
+  ],
+  "actions": [
+    { "id": "saves", "label": "Open Saves", "open": "saves" },
+    { "id": "screenshots", "label": "Open Screenshots", "open": "screenshots" }
+  ],
+  "system": {
+    "windows": { "version": "10", "graphics": { "vulkan": "1.2" } }
+  }
+}
