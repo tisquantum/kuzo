@@ -526,6 +526,19 @@ if(MSVC)
     target_sources(ps2EntryRunner PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/../docs/art/kuzo.rc"
         "${CMAKE_CURRENT_SOURCE_DIR}/../docs/art/kuzo.manifest")
+    # The publisher and version in the program's properties. A release passes its
+    # tag (v0.2.1); anything that isn't a version number counts as 0.0.0.
+    set(KUZO_VERSION "" CACHE STRING "Version shown in kuzo.exe's properties, like 0.2.1")
+    if(KUZO_VERSION MATCHES "^v?([0-9]+)\\.([0-9]+)\\.([0-9]+)")
+        set(KUZO_VERSION_COMMAS "${CMAKE_MATCH_1},${CMAKE_MATCH_2},${CMAKE_MATCH_3},0")
+        string(REGEX REPLACE "^v" "" KUZO_VERSION_TEXT "${KUZO_VERSION}")
+    else()
+        set(KUZO_VERSION_COMMAS "0,0,0,0")
+        set(KUZO_VERSION_TEXT "0.0.0")
+    endif()
+    configure_file("${CMAKE_CURRENT_SOURCE_DIR}/../docs/art/version.rc.in"
+        "${CMAKE_CURRENT_BINARY_DIR}/version.rc" @ONLY)
+    target_sources(ps2EntryRunner PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/version.rc")
 endif()
 
 target_include_directories(ps2_runtime PUBLIC

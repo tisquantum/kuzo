@@ -100,7 +100,10 @@ void shade(ivec2 xy, uint r, uint g, uint b, uint a, float su, float sv, float q
         uint tr = texel.x;
         uint tg = texel.y;
         uint tb = texel.z;
-        uint ta = tcc != 0u ? texel.w : a;
+        // tcc above 1: a frame read as a CT24 texture. Its alpha is TEXA's TA0
+        // (bits 8-15), or 0 for black with AEM (bit 16), not the frame's own.
+        uint ta = tcc > 1u ? ((tcc & 0x10000u) != 0u && (tr | tg | tb) == 0u ? 0u : (tcc >> 8) & 255u)
+                           : tcc != 0u ? texel.w : a;
         if (tfx == 0u) {
             r = min(255u, (tr * r) >> 7);
             g = min(255u, (tg * g) >> 7);

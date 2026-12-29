@@ -58,6 +58,7 @@
         { "label": "16:10", "set": { "aspect": "1.6" } },
         { "label": "16:9", "set": { "aspect": "1.77778" } },
         { "label": "21:9", "set": { "aspect": "2.33333" } },
+        { "label": "2.4:1", "set": { "aspect": "2.4" } },
         { "label": "32:9", "set": { "aspect": "3.55556" } }
       ],
       "defaults": { "aspect": "1.33333" }

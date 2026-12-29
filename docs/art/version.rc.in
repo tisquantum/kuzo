@@ -1,0 +1,31 @@
+// kuzo.exe's Details tab. CMake fills in the version (KUZO_VERSION).
+#include <winver.h>
+
+1 VERSIONINFO
+FILEVERSION @KUZO_VERSION_COMMAS@
+PRODUCTVERSION @KUZO_VERSION_COMMAS@
+FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
+FILEFLAGS 0
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+FILESUBTYPE VFT2_UNKNOWN
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName", "Kuzo project (github.com/tisquantum/kuzo)"
+            VALUE "FileDescription", "Kuzo"
+            VALUE "FileVersion", "@KUZO_VERSION_TEXT@"
+            VALUE "InternalName", "kuzo"
+            VALUE "LegalCopyright", "Free software under the GNU GPL, version 3"
+            VALUE "OriginalFilename", "kuzo.exe"
+            VALUE "ProductName", "Kuzo"
+            VALUE "ProductVersion", "@KUZO_VERSION_TEXT@"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END

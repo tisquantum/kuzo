@@ -4250,7 +4250,8 @@ private:
         return oldestStale != nullptr ? oldestStale : oldestLive;
     }
 
-    // The top-left width x height of a target's colour as a CT32 texture,
+    // The top-left width x height of a target's colour as a CT32 texture (black
+    // below the target's end),
     // copied (or, at an internal scale, nearest-sampled) on the GPU. The
     // image is UNORM so it can be blitted, and sampled through a UINT view.
     Texture *copyTargetTexture(Target &target, const TexKey &key, uint32_t texa, Range blocks,
@@ -4322,12 +4323,23 @@ private:
         vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | kShaderStages, VK_PIPELINE_STAGE_TRANSFER_BIT,
                              0, 0, nullptr, 0, nullptr, 2, toCopy);
         const uint32_t sc = target.scale;
+        const uint32_t rows = std::min(height, target.height);
+        if (rows < height && !reuse)
+        {
+            const VkClearColorValue black{};
+            const VkImageSubresourceRange whole{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            vkCmdClearColorImage(cmd, image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &whole);
+            VkMemoryBarrier cleared{};
+            cleared.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+            cleared.srcAccessMask = cleared.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &cleared, 0, nullptr, 0, nullptr);
+        }
         if (sc == 1u)
         {
             VkImageCopy region{};
             region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
             region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-            region.extent = {width, height, 1};
+            region.extent = {width, rows, 1};
             vkCmdCopyImage(cmd, target.colorImage.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, image.image,
                            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
         }
@@ -4336,8 +4348,8 @@ private:
             VkImageBlit region{};
             region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
             region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-            region.srcOffsets[1] = {static_cast<int32_t>(width * sc), static_cast<int32_t>(height * sc), 1};
-            region.dstOffsets[1] = {static_cast<int32_t>(width), static_cast<int32_t>(height), 1};
+            region.srcOffsets[1] = {static_cast<int32_t>(width * sc), static_cast<int32_t>(rows * sc), 1};
+            region.dstOffsets[1] = {static_cast<int32_t>(width), static_cast<int32_t>(rows), 1};
             vkCmdBlitImage(cmd, target.colorImage.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, image.image,
                            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region, VK_FILTER_NEAREST);
         }
@@ -4402,6 +4414,22 @@ private:
         // Not for the 640-wide scene buffers: Kri samples them for full-screen
         // passes about 200 times a frame, and a readback each time costs most
         // of the frame rate.
+        // They do matter for the draws that read the other scene buffer as a
+        // picture: Kri's targeting beam adds the previous frame to this one,
+        // and Kuzo in flight is blurred with it. Local memory has never seen
+        // that frame, and shows whatever an earlier level left there. Copied
+        // once a frame. The alpha byte, where textures live, comes along but
+        // isn't read: a CT24 texture takes its alpha from TEXA (cb.tcc).
+        for (Target &slot : targets)
+        {
+            if (&slot != &target && slot.live && slot.dirty && slot.image.image && slot.fbw >= 8u && slot.fbw == tex.tbw &&
+                slot.fpsm == GS_PSM_CT24 && tex.psm == GS_PSM_CT24 && width <= slot.width &&
+                tex.tbp0 == GSInternal::framePageBaseToBlock(slot.fbp))
+            {
+                if (Texture *copied = copyTargetTexture(slot, key, texa, blocks, width, height))
+                    return copied;
+            }
+        }
         for (Target &slot : targets)
         {
             if (!slot.live || !slot.dirty || !slot.image.image || slot.fbw >= 8u || slot.fpsm != tex.psm ||
@@ -4917,6 +4945,8 @@ private:
         cb.maxV = static_cast<uint32_t>((ctx.clamp >> 34) & 0x3FFu);
         cb.tfx = ctx.tex0.tfx;
         cb.tcc = ctx.tex0.tcc;
+        if (cb.tcc != 0u && texture && texture->copiedFrom != nullptr && ctx.tex0.psm == GS_PSM_CT24)
+            cb.tcc = 2u | (static_cast<uint32_t>(state.texa.ta0) << 8) | (state.texa.aem ? 0x10000u : 0u);
         cb.abe = state.prim.abe ? 1u : 0u;
         cb.pabe = state.pabe ? 1u : 0u;
         cb.fge = state.prim.fge ? 1u : 0u;

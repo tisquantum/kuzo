@@ -2034,6 +2034,13 @@ namespace ps2recomp
             return prefixMaxEnd[idx] > address;
         };
 
+        std::unordered_set<uint32_t> functionStarts;
+        functionStarts.reserve(m_functions.size());
+        for (const auto &function : m_functions)
+        {
+            functionStarts.insert(function.start);
+        }
+
         for (const auto &function : m_functions)
         {
             if (!function.isRecompiled || function.isStub || function.isSkipped)
@@ -2041,10 +2048,9 @@ namespace ps2recomp
                 continue;
             }
 
-            if (isEntryFunctionName(function.name) && nestedInRealFunction(function.start))
-            {
-                continue;
-            }
+            // A thread can be resumed in a nested block. Where that block branches out of itself, or jumps
+            // through a table to a case that lies outside, its owner has to take over there.
+            const bool nested = isEntryFunctionName(function.name) && nestedInRealFunction(function.start);
 
             auto decodedIt = m_decodedFunctions.find(function.start);
             if (decodedIt == m_decodedFunctions.end())
@@ -2056,16 +2062,24 @@ namespace ps2recomp
             CodeGenerator::AnalysisResult analysisResult =
                 m_codeGenerator->collectInternalBranchTargets(function, instructions, &m_functions);
 
-            auto &ownerTargets = m_resumeEntryTargetsByOwner[function.start];
-            ownerTargets.insert(ownerTargets.end(),
-                                analysisResult.resumeEntryPoints.begin(),
-                                analysisResult.resumeEntryPoints.end());
-            ownerTargets.insert(ownerTargets.end(),
-                                analysisResult.indirectFallbackEntryPoints.begin(),
-                                analysisResult.indirectFallbackEntryPoints.end());
+            if (!nested)
+            {
+                auto &ownerTargets = m_resumeEntryTargetsByOwner[function.start];
+                ownerTargets.insert(ownerTargets.end(),
+                                    analysisResult.resumeEntryPoints.begin(),
+                                    analysisResult.resumeEntryPoints.end());
+                ownerTargets.insert(ownerTargets.end(),
+                                    analysisResult.indirectFallbackEntryPoints.begin(),
+                                    analysisResult.indirectFallbackEntryPoints.end());
+            }
 
             for (uint32_t target : analysisResult.externalEntryPoints)
             {
+                if (nested && functionStarts.contains(target))
+                {
+                    continue; // has an entry of its own
+                }
+
                 const Function *owner = findContainingFunction(target);
                 if (!owner)
                 {

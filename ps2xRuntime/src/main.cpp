@@ -1006,6 +1006,26 @@ namespace
             return held;
         }
 
+        // Testing: PS2X_KRI_NEXT_LEVEL=<level>@<frame> leaves the level at that
+        // frame, through the game's own Game::exitLevel, for that one. Some
+        // things only go wrong in a level that follows another.
+        void leaveLevelForTest(uint8_t *rdram, R5900Context *ctx)
+        {
+            constexpr uint32_t kGame = 0x3C4590u;
+            constexpr uint32_t kExitLevel = 0x2BE5F0u; // __4Gamei
+            static const char *const value = std::getenv("PS2X_KRI_NEXT_LEVEL");
+            static uint32_t frame = 0;
+            const char *at = value ? std::strchr(value, '@') : nullptr;
+            if (!at || ++frame != static_cast<uint32_t>(std::atoi(at + 1)))
+                return;
+            g_startLevel = std::atoi(value);
+            // EndFrame has returned: go there first, and on from there.
+            SET_GPR_U32(ctx, 4, kGame);
+            SET_GPR_U32(ctx, 5, 1u);
+            ctx->pc = kExitLevel;
+            std::cout << "[kri] PS2X_KRI_NEXT_LEVEL: leaving for level " << g_startLevel << std::endl;
+        }
+
         void endFrameHook(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
         {
             using Clock = std::chrono::steady_clock;
@@ -1022,6 +1042,8 @@ namespace
             // 0x101cf0, which land here again.
             if (ctx->pc != GPR_U32(ctx, 31))
                 return;
+
+            leaveLevelForTest(rdram, ctx);
 
             // Gameplay waits for one vblank per frame: the frame rate cap.
             if (!g_movieActive)
@@ -1057,6 +1079,45 @@ namespace
                 std::cout << "[kri] dt frames " << frames << " game time " << hostTime
                           << " s, vblank time " << vblankTime << " s" << std::endl;
             }
+        }
+
+        // Some levels (village2, village3, island2, island exam) load behind a
+        // slide show. startLevel reads the level's opening picture into the
+        // shared temp buffer and then waits for the slides still to come, each
+        // of which reads the loading cursor into that same buffer. A PS2 loads
+        // slowly enough to be through them by then; here slides were left, the
+        // picture was overwritten and the game stopped with "expect image to be
+        // 16-bit". So wait for the slides first, then read the picture.
+        constexpr uint32_t kInitInitialImage = 0x2B2AF8u; // __12LevelManager
+        constexpr uint32_t kWaitUntilFinished = 0x2E6080u; // __16engLoadIndicator
+        constexpr uint32_t kLoadIndicatorGpOffset = static_cast<uint32_t>(-0x28A4);
+        PS2Runtime::RecompiledFunction g_initInitialImage = nullptr;
+
+        void initInitialImageHook(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+        {
+            static bool s_waited = false;
+            static uint32_t s_manager = 0u;
+            static uint32_t s_return = 0u;
+            const uint32_t indicator = guestWord(rdram, GPR_U32(ctx, 28) + kLoadIndicatorGpOffset);
+            if (s_waited)
+            {
+                // Back from the wait, which returned to this function.
+                s_waited = false;
+                SET_GPR_U32(ctx, 4, s_manager);
+                SET_GPR_U32(ctx, 31, s_return);
+            }
+            else if (indicator != 0u && guestWord(rdram, indicator + 0x10u) != 0u &&
+                     (guestWord(rdram, indicator + 0x20u) & 0xFFu) == 2u) // active, a slide show
+            {
+                s_waited = true;
+                s_manager = GPR_U32(ctx, 4);
+                s_return = GPR_U32(ctx, 31);
+                SET_GPR_U32(ctx, 4, indicator);
+                SET_GPR_U32(ctx, 31, kInitInitialImage);
+                ctx->pc = kWaitUntilFinished;
+                return;
+            }
+            g_initInitialImage(rdram, ctx, runtime);
         }
 
         PS2Runtime::RecompiledFunction g_preLevelMovie = nullptr;
@@ -2631,6 +2692,9 @@ namespace
             g_doLevel = runtime.lookupFunction(kDoLevel);
             if (g_doLevel)
                 runtime.registerFunction(kDoLevel, doLevelHook);
+            g_initInitialImage = runtime.lookupFunction(kInitInitialImage);
+            if (g_initInitialImage)
+                runtime.registerFunction(kInitInitialImage, initInitialImageHook);
             g_getLevelInfo = runtime.lookupFunction(kGetLevelInfo);
             if (g_getLevelInfo)
                 runtime.registerFunction(kGetLevelInfo, getLevelInfoHook);

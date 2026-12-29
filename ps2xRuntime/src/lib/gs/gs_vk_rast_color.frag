@@ -146,7 +146,9 @@ void main() {
         uint tr = texel.x;
         uint tg = texel.y;
         uint tb = texel.z;
-        uint ta = tcc != 0u ? texel.w : a;
+        // tcc above 1: alpha from TEXA, see gs_vk_rast.frag.
+        uint ta = tcc > 1u ? ((tcc & 0x10000u) != 0u && (tr | tg | tb) == 0u ? 0u : (tcc >> 8) & 255u)
+                           : tcc != 0u ? texel.w : a;
         if (tfx == 0u) {
             r = min(255u, (tr * r) >> 7);
             g = min(255u, (tg * g) >> 7);
