@@ -20,7 +20,8 @@ env:
 
 jobs:
   windows:
-    runs-on: windows-latest
+    # Visual Studio 2022, which Kuzo is developed and tested with. "latest" changes compilers by itself.
+    runs-on: windows-2022
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
