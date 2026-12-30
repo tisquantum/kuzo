@@ -88,6 +88,7 @@ else()
             imgui
             GIT_REPOSITORY https://github.com/ocornut/imgui.git
             GIT_TAG b1bcb12a624af7509894c8e77dd47416997777fa # v1.92.7-docking
+            GIT_SHALLOW TRUE
         )
         FetchContent_GetProperties(imgui)
 
@@ -110,6 +111,7 @@ else()
             rlImGui
             GIT_REPOSITORY https://github.com/raylib-extras/rlImGui.git
             GIT_TAG 118221c8a532501a3c2c236b62950877cbefc2b4 # Raylib_5_5
+            GIT_SHALLOW TRUE
         )
         FetchContent_GetProperties(rlImGui)
 

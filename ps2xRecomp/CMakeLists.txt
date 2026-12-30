@@ -13,6 +13,7 @@ FetchContent_Declare(
     elfio
     GIT_REPOSITORY https://github.com/serge1/ELFIO.git
     GIT_TAG 8ae6cec5d60495822ecd57d736f66149da9b1830 # Release_3.12
+    GIT_SHALLOW TRUE
 )
 FetchContent_MakeAvailable(elfio)
 
@@ -34,6 +35,7 @@ FetchContent_Declare(
     libdwarf
     GIT_REPOSITORY https://github.com/davea42/libdwarf-code.git
     GIT_TAG 2e088b983562860f497b4fd789a3e61524eb857c # v2.2.0
+    GIT_SHALLOW TRUE
 )
 
 set(BUILD_DWARFDUMP    OFF CACHE BOOL "" FORCE)
