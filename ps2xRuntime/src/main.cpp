@@ -15,6 +15,7 @@ void ps2xSetPresentAspectOverride(double aspect);   // gs_vk.cpp
 void ps2xSetCsrFieldRead(bool active);              // ps2_memory.cpp
 #include "runtime/gs/gs_cpu_backend.h"
 #include "runtime/gs/gs_threaded_backend.h"
+#include "runtime/ps2_remix.h"
 #include "runtime/ps2_settings.h"
 #include "runtime/ps2_input.h"
 #include "runtime/ps2_prompts.h"
@@ -43,6 +44,7 @@ void ps2xSetVBlankHz(double hz);
 // gs_frontend.cpp: narrows screen-space sprites (z at the far plane) toward
 // the centre of the screen by this factor (1 = off).
 void gsSetHudSqueeze(float factor);
+void ps2xSetSceneView(float focalX, float focalY, float centreX, float centreY, float c, float d, float nearest);
 
 #if defined(__ANDROID__)
 #include <android/log.h>
@@ -383,12 +385,42 @@ namespace
             return aspect > 4.0 / 3.0 + 0.01 ? static_cast<float>((4.0 / 3.0) / aspect) : 1.0f;
         }
 
+        bool needsCamera() { return ps2x::remix::active() || ps2x::settings::get().ambientOcclusion; }
+
+        // Ambient occlusion needs to know what depth means. Ray tracing puts the frame's triangles back where they were in the
+        // level: Build's screen matrix (0x350db8..0x350fec), as its parts.
+        void traceCamera(uint8_t *rdram, uint32_t camera)
+        {
+            if (!needsCamera())
+                return;
+            const auto field = [&](uint32_t offset) { return guestFloat(rdram, camera + offset); };
+            ps2x::remix::Camera to;
+            const float focal = field(0x00u);
+            to.scale[0] = focal * field(kCameraScaleX) * g_wideScale;
+            to.scale[1] = focal * field(0x2Cu);
+            to.centre[0] = field(0x20u);
+            to.centre[1] = field(0x24u);
+            to.nearest = field(0x10u);
+            to.farthest = field(0x14u);
+            const float range = to.farthest - to.nearest, atFar = field(0x18u), atNear = field(0x1Cu);
+            to.depthC = (atFar * to.farthest - atNear * to.nearest) / range;
+            to.depthD = to.farthest * to.nearest * (atNear - atFar) / range;
+            for (uint32_t i = 0; i < 16u; ++i)
+                to.toWorld[i] = field(0xD0u + i * 4u);
+            to.valid = range > 0.0f && to.scale[0] != 0.0f && to.scale[1] != 0.0f && to.depthD != 0.0f;
+            // Sky and shadows have cameras of their own, with depths beyond the scene's.
+            if (to.valid && to.depthD > 2000.0f)
+                ps2xSetSceneView(to.scale[0], to.scale[1], to.centre[0], to.centre[1], to.depthC, to.depthD, to.nearest);
+            if (ps2x::remix::active())
+                ps2x::remix::setCamera(to);
+        }
+
         void cameraBuildHook(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
         {
             // The aspect can change in the options menu: follow it per frame.
             g_wideScale = currentWideScale();
             gsSetHudSqueeze(g_wideScale);
-            if (g_wideScale == 1.0f)
+            if (g_wideScale == 1.0f && !needsCamera())
             {
                 g_cameraBuild(rdram, ctx, runtime);
                 return;
@@ -406,6 +438,9 @@ namespace
             setGuestFloat(rdram, camera + kCameraScaleX, scaleX);
             setGuestFloat(rdram, camera + kCameraClipW, clipW);
             if (ctx->pc != ra)
+                return;
+            traceCamera(rdram, camera);
+            if (g_wideScale == 1.0f)
                 return;
 
             // draw3 tests bounds with a separate world-to-clip matrix. Build

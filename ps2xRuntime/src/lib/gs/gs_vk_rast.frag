@@ -1,5 +1,6 @@
 #version 450
 #extension GL_ARB_fragment_shader_interlock : enable
+#extension GL_GOOGLE_include_directive : enable
 layout(pixel_interlock_ordered) in;
 #ifdef GS_EARLY
 layout(early_fragment_tests) in;
@@ -129,6 +130,8 @@ uint blendChannel(uint cs, uint cd, uint cAlpha, uint aSel, uint bSel, uint dSel
     return uint(clamp(v, 0, 255));
 }
 
+#include "gs_vk_bump.glsl"
+
 bool alphaPass(uint a) {
     if (ate == 0u) return true;
     if (atst == 0u) return false;
@@ -167,6 +170,13 @@ void main() {
         // (bits 8-15), or 0 for black with AEM (bit 16), not the frame's own.
         uint ta = tcc > 1u ? ((tcc & 0x10000u) != 0u && (tr | tg | tb) == 0u ? 0u : (tcc >> 8) & 255u)
                            : tcc != 0u ? texel.w : a;
+        if (GS.tail[1] != 0u) {
+            vec2 uv = vec2(su, sv);
+            float shade = bumpShade(uv, dFdx(uv), dFdy(uv), texel);
+            tr = uint(clamp(float(tr) * shade + 0.5, 0.0, 255.0));
+            tg = uint(clamp(float(tg) * shade + 0.5, 0.0, 255.0));
+            tb = uint(clamp(float(tb) * shade + 0.5, 0.0, 255.0));
+        }
         if (tfx == 0u) {
             r = min(255u, (tr * r) >> 7);
             g = min(255u, (tg * g) >> 7);

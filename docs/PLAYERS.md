@@ -23,6 +23,17 @@ Keep the `kit` folder next to `kuzo.exe` (on Linux also `lib`): it holds what bu
 - F3: frame rate counter
 - F12: screenshot
 
+When there is a new version, the launcher says so, and Update installs it. To see whether there is one
+it asks GitHub when it opens; you can turn that off in Settings, under Game.
+
+For more depth, turn on ambient occlusion and bump maps in Settings, under Display. They keep the game's
+painted look, and work without ray tracing.
+
+Ray tracing (Windows, experimental): in Settings, under Display, "Get ray tracing" downloads NVIDIA's RTX
+Remix (232 MB, 1 GB of free space while it installs). It needs a graphics card with ray tracing and a
+current driver. The first start takes a while longer. Alt+X opens Remix's own menu, for quality and DLSS.
+The game shows only what is in view, so shadows and light from things behind the camera can be missing.
+
 Saves, settings, screenshots and logs are in `%LOCALAPPDATA%\Kuzo`, on Linux in
 `~/.local/share/kuzo`. To keep them next to the
 program, put an empty file named `portable.txt` beside `kuzo.exe`.

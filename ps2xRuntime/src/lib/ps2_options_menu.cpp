@@ -4,12 +4,15 @@
 #include "rlImGui.h"
 #include "runtime/gs/gs_gpu.h"
 #include "runtime/ps2_dualsense.h"
+#include "runtime/ps2_remix.h"
 #include "runtime/ps2_settings.h"
+#include "runtime/ps2_update.h"
 #include "raylib.h"
 
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <iterator>
 
 namespace
@@ -194,13 +197,29 @@ namespace
         return changed;
     }
 
+    // Linux, and Windows when another program keeps the controller to itself:
+    // the buttons work, the extras below don't.
+    bool dualsenseListed()
+    {
+        for (int pad = 0; pad < 4; ++pad)
+        {
+            const char *name = IsGamepadAvailable(pad) ? GetGamepadName(pad) : nullptr;
+            if (name && (std::strstr(name, "PS5") || std::strstr(name, "DualSense")))
+                return true;
+        }
+        return false;
+    }
+
     bool drawControls(Controls &c)
     {
         bool changed = false;
         changed |= percent("Stick dead zone", c.deadZone, 0.0f, 0.5f);
         changed |= percent("Rumble", c.rumble, 0.0f, 1.0f);
         changed |= ImGui::Combo("Button pictures", &c.prompts, "Device in use\0PlayStation\0Xbox\0Keyboard\0");
-        if (ImGui::TreeNode("dualsense", "DualSense (%s)", ps2x::dualsense::connected() ? "connected" : "not connected"))
+        const char *dualsense = ps2x::dualsense::connected() ? "connected"
+                                : dualsenseListed()          ? "connected as a plain controller"
+                                                             : "not connected";
+        if (ImGui::TreeNode("dualsense", "DualSense (%s)", dualsense))
         {
             changed |= ImGui::Checkbox("Touchpad sweeps the targeter", &c.touchpad);
             changed |= ImGui::Checkbox("Adaptive triggers", &c.triggers);
@@ -262,6 +281,46 @@ namespace
         }
         return changed;
     }
+
+#if defined(_WIN32)
+    // The switch, or the download it needs first.
+    bool drawRayTracing(ps2x::settings::Values &values)
+    {
+        using ps2x::update::State;
+        static ps2x::update::Updater remix;
+        bool changed = false;
+        const State state = remix.state();
+        if (ps2x::remix::installed())
+        {
+            changed = ImGui::Checkbox("Ray tracing (RTX Remix)", &values.rayTracing);
+            const std::string problem = ps2x::remix::problem();
+            if (!problem.empty())
+                ImGui::TextWrapped("%s", problem.c_str());
+            else
+                ImGui::TextDisabled("Experimental. Needs a graphics card with ray tracing. Alt+X opens Remix's own menu.");
+        }
+        else if (state == State::Downloading || state == State::Installing)
+        {
+            ImGui::ProgressBar(state == State::Downloading ? remix.progress() : 1.0f, ImVec2(ImGui::CalcItemWidth(), 0),
+                               state == State::Downloading ? "Getting RTX Remix" : "Installing RTX Remix");
+            ImGui::SameLine();
+            ImGui::BeginDisabled(state == State::Installing);
+            if (ImGui::Button("Cancel##remix"))
+                remix.cancel();
+            ImGui::EndDisabled();
+        }
+        else
+        {
+            if (ImGui::Button(state == State::Failed ? "Try again##remix" : "Get ray tracing (RTX Remix)..."))
+                remix.installRemix(ps2x::remix::runtimeFolder());
+            if (state == State::Failed)
+                ImGui::TextWrapped("%s", remix.error().c_str());
+            else
+                ImGui::TextDisabled("Experimental, for graphics cards with ray tracing. Downloads 232 MB from NVIDIA.");
+        }
+        return changed;
+    }
+#endif
 }
 
 void PS2OptionsMenu::drawTabs()
@@ -338,6 +397,15 @@ void PS2OptionsMenu::drawTabs()
         }
         ImGui::TextDisabled("Game time follows the real clock, so speed stays correct at any rate.");
 
+        changed |= ImGui::Checkbox("Ambient occlusion", &values.ambientOcclusion);
+        ImGui::TextDisabled("Soft shade in corners and folds.");
+        changed |= ImGui::Checkbox("Bump maps", &values.bumpMaps);
+        ImGui::TextDisabled("Gives the painted surfaces some relief. Best at 2x resolution or more.");
+
+#if defined(_WIN32)
+        changed |= drawRayTracing(values);
+#endif
+
         if (ImGui::Checkbox("Flicker filter (original)", &values.flickerFilter))
             changed = true;
         ImGui::TextDisabled("Blends each line with the next, as the PS2 did for TVs; softer image.");
@@ -368,6 +436,7 @@ void PS2OptionsMenu::drawTabs()
             changed |= ImGui::Checkbox("Skip story movies before levels", &values.skipLevelMovies);
             changed |= ImGui::Checkbox("Pause while this menu is open", &values.pauseInMenu);
             changed |= ImGui::Checkbox("Pause when another window is in front", &values.pauseUnfocused);
+            changed |= ImGui::Checkbox("Look for new versions when the launcher opens", &values.checkUpdates);
             ImGui::TextDisabled("F12 saves a screenshot at the internal resolution in the screenshots folder.");
             ImGui::EndTabItem();
         }

@@ -11,6 +11,9 @@ FFmpeg 7.1.1 (LGPL 2.1 or later)    avcodec, avutil, swscale, built by
 
 FFmpeg's source: https://ffmpeg.org/releases/ffmpeg-7.1.1.tar.xz
 
+NVIDIA RTX Remix isn't part of Kuzo. If you ask for ray tracing, it is downloaded from
+https://github.com/NVIDIAGameWorks/rtx-remix/releases with its own licenses.
+
 On Linux the same, without ".exe", and:
 Clang and LLD                       from the same page, with their symbol tables removed
 FFmpeg                              in the folder lib, with avformat and swresample

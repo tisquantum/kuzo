@@ -64,10 +64,14 @@ namespace ps2x::settings
             out << "show_perf=" << values.showPerf << "\n";
             out << "flicker_filter=" << (values.flickerFilter ? 1 : 0) << "\n";
             out << "fullscreen=" << (values.fullscreen ? 1 : 0) << "\n";
+            out << "ambient_occlusion=" << (values.ambientOcclusion ? 1 : 0) << "\n";
+            out << "bump_maps=" << (values.bumpMaps ? 1 : 0) << "\n";
+            out << "ray_tracing=" << (values.rayTracing ? 1 : 0) << "\n";
             out << "skip_intro=" << (values.skipIntro ? 1 : 0) << "\n";
             out << "skip_level_movies=" << (values.skipLevelMovies ? 1 : 0) << "\n";
             out << "pause_unfocused=" << (values.pauseUnfocused ? 1 : 0) << "\n";
             out << "pause_in_menu=" << (values.pauseInMenu ? 1 : 0) << "\n";
+            out << "check_updates=" << (values.checkUpdates ? 1 : 0) << "\n";
             out << "volume=" << values.volume << "\n";
             out << "dead_zone=" << c.deadZone << "\n";
             out << "modern_camera=" << (c.modernCamera ? 1 : 0) << "\n";
@@ -122,6 +126,12 @@ namespace ps2x::settings
                         values.flickerFilter = std::atoi(value.c_str()) != 0;
                     const bool on = std::atoi(value.c_str()) != 0;
                     const float number = static_cast<float>(std::atof(value.c_str()));
+                    if (key == "ambient_occlusion")
+                        values.ambientOcclusion = on;
+                    if (key == "bump_maps")
+                        values.bumpMaps = on;
+                    if (key == "ray_tracing")
+                        values.rayTracing = on;
                     if (key == "fullscreen")
                         values.fullscreen = on;
                     else if (key == "skip_intro")
@@ -132,6 +142,8 @@ namespace ps2x::settings
                         values.pauseUnfocused = on;
                     else if (key == "pause_in_menu")
                         values.pauseInMenu = on;
+                    else if (key == "check_updates")
+                        values.checkUpdates = on;
                     else if (key == "volume")
                         values.volume = number;
                     else if (key == "dead_zone")

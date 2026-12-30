@@ -21,6 +21,7 @@ SHADERS = [
      "kGsVkRastColorEarly"),
     ("gs_vk_present.frag", [], "gs_vk_present.frag.spv", "gs_vk_present_frag.inc", "kGsVkPresentFrag"),
     ("gs_vk_resolve.comp", [], "gs_vk_resolve.comp.spv", "gs_vk_resolve.inc", "kGsVkResolve"),
+    ("gs_vk_occlusion.comp", [], "gs_vk_occlusion.comp.spv", "gs_vk_occlusion.inc", "kGsVkOcclusion"),
 ]
 
 

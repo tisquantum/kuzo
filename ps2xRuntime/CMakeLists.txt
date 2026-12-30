@@ -389,9 +389,11 @@ add_library(ps2_runtime STATIC
     src/lib/ps2_input_host.cpp
     src/lib/ps2_input_linux.cpp
     src/lib/ps2_dualsense.cpp
+    src/lib/ps2_remix.cpp
     src/lib/ps2_prompts.cpp
     src/lib/ps2_disc.cpp
     src/lib/ps2_launch.cpp
+    src/lib/ps2_update.cpp
     src/lib/ps2_game_build.cpp
     src/lib/ps2_screenshot.cpp
     src/lib/ps2_profiler.cpp
@@ -515,6 +517,19 @@ if(PS2X_DEFAULT_BOOT_ELF_DEFINE)
     )
 endif()
 
+# The version, for the launcher's updates and the program's properties. A
+# release passes its tag (v0.2.1); anything that isn't a version number counts
+# as 0.0.0, which never looks for updates.
+set(KUZO_VERSION "" CACHE STRING "This build's version, like 0.2.1")
+if(KUZO_VERSION MATCHES "^v?([0-9]+)\\.([0-9]+)\\.([0-9]+)$")
+    set(KUZO_VERSION_COMMAS "${CMAKE_MATCH_1},${CMAKE_MATCH_2},${CMAKE_MATCH_3},0")
+    string(REGEX REPLACE "^v" "" KUZO_VERSION_TEXT "${KUZO_VERSION}")
+else()
+    set(KUZO_VERSION_COMMAS "0,0,0,0")
+    set(KUZO_VERSION_TEXT "0.0.0")
+endif()
+set_source_files_properties(src/lib/ps2_update.cpp PROPERTIES COMPILE_DEFINITIONS "KUZO_VERSION_TEXT=\"${KUZO_VERSION_TEXT}\"")
+
 if(MSVC)
     target_compile_options(ps2EntryRunner PRIVATE /FS)
     # Public symbols in a PDB let PS2X_PROFILE name functions. NOICF keeps those names unambiguous.
@@ -523,16 +538,7 @@ if(MSVC)
     target_sources(ps2EntryRunner PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/../docs/art/kuzo.rc"
         "${CMAKE_CURRENT_SOURCE_DIR}/../docs/art/kuzo.manifest")
-    # The publisher and version in the program's properties. A release passes its
-    # tag (v0.2.1); anything that isn't a version number counts as 0.0.0.
-    set(KUZO_VERSION "" CACHE STRING "Version shown in kuzo.exe's properties, like 0.2.1")
-    if(KUZO_VERSION MATCHES "^v?([0-9]+)\\.([0-9]+)\\.([0-9]+)")
-        set(KUZO_VERSION_COMMAS "${CMAKE_MATCH_1},${CMAKE_MATCH_2},${CMAKE_MATCH_3},0")
-        string(REGEX REPLACE "^v" "" KUZO_VERSION_TEXT "${KUZO_VERSION}")
-    else()
-        set(KUZO_VERSION_COMMAS "0,0,0,0")
-        set(KUZO_VERSION_TEXT "0.0.0")
-    endif()
+    # The publisher and version in the program's properties.
     configure_file("${CMAKE_CURRENT_SOURCE_DIR}/../docs/art/version.rc.in"
         "${CMAKE_CURRENT_BINARY_DIR}/version.rc" @ONLY)
     target_sources(ps2EntryRunner PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/version.rc")

@@ -738,7 +738,7 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
     {
         if (!s_hasUploadedFrame)
         {
-            Image blank = GenImageColor(FB_WIDTH, FB_HEIGHT, MAGENTA);
+            Image blank = GenImageColor(FB_WIDTH, FB_HEIGHT, BLACK); // nothing drawn yet: movies are being skipped, or it loads
             UpdateTexture(tex, blank.data);
             UnloadImage(blank);
             s_hasUploadedFrame = true;
@@ -3170,6 +3170,20 @@ void PS2Runtime::run()
             testOverlayOpened = true;
             GsGpuSetOverlay(true);
         }
+        // PS2X_TEST_LOOK=<s>:<ao><bump>[,...], such as 14:00,16:10,18:01
+        static const char *look = std::getenv("PS2X_TEST_LOOK");
+        if (double at = 0.0; look && std::sscanf(look, "%lf", &at) == 1 &&
+                             std::chrono::duration<double>(std::chrono::steady_clock::now() - testStart).count() >= at)
+        {
+            int occlusion = 0, bump = 0;
+            std::sscanf(look, "%*lf:%1d%1d", &occlusion, &bump);
+            ps2x::settings::Values values = ps2x::settings::get();
+            values.ambientOcclusion = occlusion != 0;
+            values.bumpMaps = bump != 0;
+            ps2x::settings::set(values);
+            look = std::strchr(look, ',');
+            look = look ? look + 1 : nullptr;
+        }
         if (testSettingsAt >= 0.0 && testNow >= testSettingsAt)
         {
             testSettingsAt = -1.0;
@@ -3193,7 +3207,23 @@ void PS2Runtime::run()
                 ps2x::settings::set(values);
             }
             if (values.fullscreen != IsWindowState(FLAG_BORDERLESS_WINDOWED_MODE))
+            {
                 ToggleBorderlessWindowed();
+#if defined(_WIN32)
+                // Graphics drivers take an OpenGL window of exactly the monitor's
+                // size as exclusive full screen. The game's Vulkan window inside
+                // it and this window (the options menu, the first frames) then
+                // hide each other until the player switches programs. One more
+                // row, below the screen's edge, keeps it an ordinary window. It
+                // needn't be above all others either.
+                if (IsWindowState(FLAG_BORDERLESS_WINDOWED_MODE))
+                {
+                    const int monitor = GetCurrentMonitor();
+                    ClearWindowState(FLAG_WINDOW_TOPMOST);
+                    SetWindowSize(GetMonitorWidth(monitor), GetMonitorHeight(monitor) + 1);
+                }
+#endif
+            }
         }
         if (!overlay && IsKeyPressed(KEY_F12))
             ps2xRequestScreenshot();

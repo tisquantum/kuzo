@@ -14,11 +14,15 @@ namespace ps2x::settings
         bool flickerFilter = false;     // the game's one-line display blend (softens the image)
         int showPerf = 0;               // on-screen counter (F3): 0 off, 1 fps, 2 with stage times
         bool showCollision = false;     // debug: the game's own collision overlay (not saved)
+        bool ambientOcclusion = false;  // darker corners and contact shadows (gs_vk_occlusion.comp)
+        bool bumpMaps = false;          // relief from the textures' own light and dark (gs_vk_bump.glsl)
+        bool rayTracing = false;        // with RTX Remix, where that is installed (ps2_remix.h)
         bool fullscreen = false;        // borderless window over the whole monitor (Alt+Enter, F11)
         bool skipIntro = false;         // no logos and intro movie at startup
         bool skipLevelMovies = false;   // no story movies before levels
         bool pauseUnfocused = true;     // hold the game while another window has the focus
         bool pauseInMenu = true;        // hold the game while the options menu is open
+        bool checkUpdates = true;       // the launcher looks for new versions
         float volume = 1.0f;            // 0..1
     };
 

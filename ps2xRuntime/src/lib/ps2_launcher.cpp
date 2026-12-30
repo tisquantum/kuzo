@@ -4,7 +4,10 @@
 
 #include "ps2_options_menu.h"
 #include "runtime/ps2_game_build.h"
+#include "runtime/ps2_dualsense.h"
 #include "runtime/ps2_input.h"
+#include "runtime/ps2_settings.h"
+#include "runtime/ps2_update.h"
 
 #include "imgui.h"
 #include "raylib.h"
@@ -150,6 +153,55 @@ namespace
         std::string m_text, m_error;
         std::chrono::steady_clock::time_point m_begun;
     };
+
+    // The line about a new version, when there is one.
+    void drawUpdate(ps2x::update::Updater &updater, bool building, float scale)
+    {
+        using ps2x::update::State;
+        const State state = updater.state();
+        const ps2x::update::Release release = updater.release();
+        if (state == State::Current)
+            ImGui::TextDisabled("Version %s, the newest", ps2x::update::currentVersion().c_str());
+        else if (state == State::Downloading || state == State::Installing)
+        {
+            ImGui::AlignTextToFramePadding();
+            ImGui::Text(state == State::Downloading ? "Getting version %s" : "Installing version %s", release.version.c_str());
+            ImGui::SameLine();
+            const float cancel = 90.0f * scale;
+            ImGui::PushStyleColor(ImGuiCol_PlotHistogram, kGold);
+            ImGui::ProgressBar(state == State::Downloading ? updater.progress() : 1.0f,
+                               ImVec2(ImGui::GetContentRegionAvail().x - cancel - 10.0f * scale, ImGui::GetFrameHeight()), "");
+            ImGui::PopStyleColor();
+            ImGui::SameLine(0, 10.0f * scale);
+            ImGui::BeginDisabled(state == State::Installing);
+            if (ImGui::Button("Cancel##update", ImVec2(cancel, 0)))
+                updater.cancel();
+            ImGui::EndDisabled();
+        }
+        else if (state == State::Available || state == State::Failed)
+        {
+            if (state == State::Failed)
+            {
+                ImGui::PushStyleColor(ImGuiCol_Text, kRed);
+                ImGui::TextWrapped("%s", updater.error().c_str());
+                ImGui::PopStyleColor();
+            }
+            else
+            {
+                ImGui::AlignTextToFramePadding();
+                ImGui::TextColored(kGold, "Version %s is out", release.version.c_str());
+                ImGui::SameLine(0, 14.0f * scale);
+            }
+            ImGui::BeginDisabled(building);
+            if (goldButton(state == State::Failed ? "Try again" : "Update", ImVec2(110.0f * scale, 0)))
+                updater.install();
+            ImGui::EndDisabled();
+            ImGui::SetItemTooltip("Downloads %.0f MB and starts Kuzo again. Saves and settings stay.", static_cast<double>(release.size) / 1e6);
+            ImGui::SameLine(0, 10.0f * scale);
+            if (ImGui::Button("What's new"))
+                ps2x::update::openPage(release.page);
+        }
+    }
 }
 
 bool ps2x::launch::showWindow(Game &game, bool playNow)
@@ -202,6 +254,10 @@ bool ps2x::launch::showWindow(Game &game, bool playNow)
     bool settings = test && std::string(test) == "settings";
     bool play = false, quit = false, focusPlay = true;
     int frames = 0;
+    ps2x::dualsense::start(); // so the Controls tab can tell whether it is there
+    ps2x::update::Updater updater;
+    if (!playNow && ps2x::settings::get().checkUpdates)
+        updater.check();
     Build build;
     bool built = false;
     auto look = [&]
@@ -256,6 +312,11 @@ bool ps2x::launch::showWindow(Game &game, bool playNow)
             pick(std::filesystem::path(std::u8string(first.begin(), first.end())));
         }
 
+        if (updater.state() == ps2x::update::State::Ready)
+            break;
+        // An update replaces the files a build uses, so there is only one at a time.
+        const bool updating = updater.state() == ps2x::update::State::Downloading || updater.state() == ps2x::update::State::Installing;
+
         if (build.takeDone())
         {
             built = true;
@@ -301,7 +362,9 @@ bool ps2x::launch::showWindow(Game &game, bool playNow)
             ImGui::TextUnformatted("KUZO");
             ImGui::PopFont();
             ImGui::TextDisabled("The Mark of Kri, recompiled for your PC");
-            ImGui::Dummy(ImVec2(0, 26.0f * scale));
+            const float below = ImGui::GetCursorPosY() + 58.0f * scale;
+            drawUpdate(updater, build.running(), scale);
+            ImGui::SetCursorPosY(std::max(ImGui::GetCursorPosY(), below));
 
             ImGui::TextUnformatted("Your copy of the game");
             ImGui::PushStyleColor(ImGuiCol_Text, game.ok ? kGreen : kRed);
@@ -317,7 +380,7 @@ bool ps2x::launch::showWindow(Game &game, bool playNow)
                 ImGui::TextDisabled("Kuzo has no game files in it. It plays the disc you own.");
             }
             ImGui::Dummy(ImVec2(0, 4.0f * scale));
-            ImGui::BeginDisabled(build.running() || picking.valid());
+            ImGui::BeginDisabled(build.running() || updating || picking.valid());
             const ImVec2 half((wide.x - 10.0f * scale) * 0.5f, 42.0f * scale);
             if (game.ok ? ImGui::Button("Use another disc image...", half) : goldButton("Pick your disc image...", half))
                 startPicking();
@@ -338,7 +401,7 @@ bool ps2x::launch::showWindow(Game &game, bool playNow)
                 ImGui::TextWrapped("The first time you play, Kuzo builds the game from your disc on this PC. It takes a few minutes.");
 
             ImGui::SetCursorPosY(bottom - (64.0f + 10.0f + 42.0f) * scale);
-            ImGui::BeginDisabled(!game.ok);
+            ImGui::BeginDisabled(!game.ok || updating);
             if (focusPlay && game.ok)
             {
                 ImGui::SetKeyboardFocusHere();
@@ -378,9 +441,12 @@ bool ps2x::launch::showWindow(Game &game, bool playNow)
     }
 
     build.stop();
+    const bool updated = updater.state() == ps2x::update::State::Ready;
     UnloadTexture(art);
     rlImGuiShutdown();
     CloseWindow();
     SetTraceLogLevel(LOG_INFO);
+    if (updated && ps2x::update::restart(std::filesystem::current_path()))
+        return false;
     return play && game.ok;
 }

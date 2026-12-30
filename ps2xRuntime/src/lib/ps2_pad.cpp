@@ -389,7 +389,7 @@ namespace
                 letters += letter;
             }
         }
-        ps2x::prompts::show(letters);
+        ps2x::prompts::show(letters, style == 2);
     }
 
     // Sends the right stick, the mouse and the sweep keys to the targeter

@@ -1,4 +1,5 @@
 #include "runtime/ps2_memory.h"
+#include "runtime/ps2_remix.h"
 #include "runtime/ps2_address.h"
 #include "runtime/gs/gs_frontend.h"
 #include "ps2_log.h"
@@ -1023,14 +1024,21 @@ bool PS2Memory::queueGsPrivWrite(uint32_t address, uint32_t size, uint64_t value
             // Nothing in flight: apply it here, still through applyGsPrivWrite
             // so a DISPFB1 write latches the presented buffer.
             lock.unlock();
+            const bool frameEnd = g_frameHasVif1 && (address & 0x1FFFFFF8u) == 0x12000070u;
             g_frameHasVif1 = false;
             applyGsPrivWrite(address, size, value);
+            if (frameEnd)
+            {
+                ps2x::remix::frameBuilt(UINT64_MAX);
+                ps2x::remix::frameDrawn(UINT64_MAX);
+            }
             return true;
         }
         const bool frameEnd = g_frameHasVif1 && (address & 0x1FFFFFF8u) == 0x12000070u;
         if (frameEnd)
         {
             g_frameHasVif1 = false;
+            ps2x::remix::frameBuilt(g_framesQueued);
             ++g_framesQueued;
         }
         waitForGs = frameEnd;
@@ -2777,7 +2785,10 @@ void PS2Memory::gsStageLoop()
                     std::memcpy(&write, packet.data.data(), std::min(sizeof(write), packet.data.size()));
                     applyGsPrivWrite(write.address, write.size, write.value);
                     if (write.frameEnd)
+                    {
+                        ps2x::remix::frameDrawn(g_framesApplied.load(std::memory_order_relaxed));
                         g_framesApplied.fetch_add(1u, std::memory_order_release);
+                    }
                     continue;
                 }
                 if (!packet.data.empty())

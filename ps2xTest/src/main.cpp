@@ -19,6 +19,7 @@ void register_ps2_gs_tests();
 void register_ps2_iop_tests();
 void register_ps2_sound_tests();
 void register_ps2_game_build_tests();
+void register_ps2_update_tests();
 void register_ps2_sif_rpc_tests();
 void register_ps2_sif_dma_tests();
 void register_ps2_recompiler_tests();
@@ -54,6 +55,7 @@ int main()
     register_ps2_iop_tests();
     register_ps2_sound_tests();
     register_ps2_game_build_tests();
+    register_ps2_update_tests();
     register_ps2_sif_rpc_tests();
     register_ps2_sif_dma_tests();
     register_ps2_recompiler_tests();

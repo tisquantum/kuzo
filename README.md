@@ -37,11 +37,17 @@ and the newest file from the `logs` folder.
 - **Higher frame rates.** The game itself runs at the rate you pick, at its normal speed. No frames
   are made up in between.
 - **Sharper picture**, up to 8 times the original resolution.
+- **More depth**, if you want it: ambient occlusion shades corners and folds, and bump maps give the painted
+  surfaces some relief. Both are soft, to keep the game's painted look, and off to start with.
 - **Widescreen**, from 16:10 to 32:9, that shows more of the world.
 - **A modern camera** on the right stick if you want one. Hold L3 and the stick sweeps Rau's
   targeter as it always did.
 - **Controllers.** Every button can be changed. A DualSense gets haptics (over USB), adaptive triggers and
   the touchpad as a targeter; on Linux it only rumbles so far. Button pictures in the game follow the controller you're holding.
+- **Ray tracing**, if you want it: with NVIDIA's [RTX Remix](https://github.com/NVIDIAGameWorks/rtx-remix) the
+  levels are lit by path tracing. It's experimental, for Windows and graphics cards with ray tracing, and a
+  separate download that the settings offer.
+- **Updates** from the launcher, when there is a new version.
 - **Sound** from the game's own sound driver, running on an emulated PlayStation 2 sound chip.
 - **Keyboard and mouse**, full screen, screenshots, pausing when you switch windows, and skipping
   logos and movies.
@@ -52,6 +58,7 @@ and the newest file from the `logs` folder.
 | Alt+Enter, F11 | Full screen |
 | F3 | Frame rate counter |
 | F12 | Screenshot |
+| Alt+X | RTX Remix's menu, with ray tracing on |
 
 ## Where your files go
 
@@ -91,7 +98,7 @@ cmake --build out/build -j
 out/build/ps2xRuntime/ps2EntryRunner
 ```
 
-`python tools/package.py 0.2.3` packs it as a release, with Clang in it. Releases are made by
+`python tools/package.py 0.3.0` packs it as a release, with Clang in it. Releases are made by
 [GitHub Actions](.github/workflows/release.yml) from a tag.
 
 What happens on the first Play: `ps2_recomp` turns the disc's program into C++, Clang compiles that, and

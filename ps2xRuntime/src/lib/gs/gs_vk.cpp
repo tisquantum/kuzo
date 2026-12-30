@@ -131,6 +131,7 @@ namespace
 #endif
 
 #include "runtime/gs/gs_gpu.h"
+#include "runtime/ps2_remix.h"
 #include "runtime/ps2_settings.h"
 #include "runtime/ps2_screenshot.h"
 #include "ps2_profiler.h"
@@ -168,6 +169,7 @@ namespace
 #include "gs_vk_pack.inc"
 #include "gs_vk_unpack.inc"
 #include "gs_vk_resolve.inc"
+#include "gs_vk_occlusion.inc"
 
 constexpr uint32_t kMaxTarget = 1024u;
 constexpr uint32_t kMaxTextures = 1024u;
@@ -178,6 +180,7 @@ constexpr uint32_t kMaxTargets = 4u;
 constexpr uint32_t kUboSlots = 16384u;
 constexpr uint32_t kSubmitSlots = 8192u;
 constexpr uint32_t kUboStride = 512u;
+constexpr uint32_t kBumpPercent = 120u;
 
 struct Range
 {
@@ -350,7 +353,8 @@ bool depthUsed(const GSContext &ctx)
 // everything the game sees stay at the native size.
 uint32_t gsScale()
 {
-    return static_cast<uint32_t>(ps2x::settings::get().gsScale);
+    // What ray tracing hides needs no detail.
+    return ps2x::remix::active() ? 1u : static_cast<uint32_t>(ps2x::settings::get().gsScale);
 }
 
 }
@@ -361,6 +365,25 @@ uint32_t gsScale()
 namespace
 {
     std::atomic<float> g_presentAspectOverride{0.0f};
+}
+
+// How the game turns distance into the depth it writes, for ambient occlusion.
+namespace
+{
+    struct SceneView
+    {
+        float focal[2]{}, centre[2]{}, depth[2]{}, nearest = 0.0f;
+    };
+    std::mutex g_sceneViewMutex;
+    SceneView g_sceneView;
+}
+
+// The scene's camera, from a game hook (see main.cpp for Kri): the screen
+// matrix with its centre in GS coordinates, and depth = c + d / distance.
+void ps2xSetSceneView(float focalX, float focalY, float centreX, float centreY, float c, float d, float nearest)
+{
+    std::lock_guard<std::mutex> lock(g_sceneViewMutex);
+    g_sceneView = {{focalX, focalY}, {centreX, centreY}, {c, d}, nearest};
 }
 
 // A game hook can show some frames at a fixed aspect whatever the setting
@@ -467,6 +490,7 @@ public:
     ~GsVkRaster() override
     {
         GsGpuUnpublish(this);
+        ps2x::remix::stop();
         if (device)
         {
             vkDeviceWaitIdle(device);
@@ -550,6 +574,13 @@ public:
                 vkDestroyPipeline(device, packPipeline, nullptr);
             if (unpackPipeline)
                 vkDestroyPipeline(device, unpackPipeline, nullptr);
+            if (occlusionPipeline)
+                vkDestroyPipeline(device, occlusionPipeline, nullptr);
+            if (occlusionLayout)
+                vkDestroyPipelineLayout(device, occlusionLayout, nullptr);
+            if (occlusionSetLayout)
+                vkDestroyDescriptorSetLayout(device, occlusionSetLayout, nullptr);
+            destroyImage(occlusionImage);
             if (resolvePipeline)
                 vkDestroyPipeline(device, resolvePipeline, nullptr);
             if (resolveLayout)
@@ -623,10 +654,23 @@ public:
         VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
         app.pApplicationName = "PS2Recomp";
         app.apiVersion = VK_API_VERSION_1_2;
-        const char *instanceExt[] = {VK_KHR_SURFACE_EXTENSION_NAME, kSurfaceExtension};
+        const char *instanceExt[3] = {VK_KHR_SURFACE_EXTENSION_NAME, kSurfaceExtension};
+        uint32_t instanceExtCount = 2;
+#if defined(_WIN32)
+        // Needed by VK_EXT_full_screen_exclusive below.
+        uint32_t offeredCount = 0;
+        vkEnumerateInstanceExtensionProperties(nullptr, &offeredCount, nullptr);
+        std::vector<VkExtensionProperties> offered(offeredCount);
+        vkEnumerateInstanceExtensionProperties(nullptr, &offeredCount, offered.data());
+        for (const VkExtensionProperties &ext : offered)
+        {
+            if (std::strcmp(ext.extensionName, VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME) == 0)
+                instanceExt[instanceExtCount++] = VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME;
+        }
+#endif
         VkInstanceCreateInfo instanceInfo{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
         instanceInfo.pApplicationInfo = &app;
-        instanceInfo.enabledExtensionCount = 2;
+        instanceInfo.enabledExtensionCount = instanceExtCount;
         instanceInfo.ppEnabledExtensionNames = instanceExt;
         if (failed(vkCreateInstance(&instanceInfo, nullptr, &instance), "instance"))
             return false;
@@ -685,6 +729,10 @@ public:
                 hasInterlockExt = true;
             if (std::strcmp(ext.extensionName, VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME) == 0)
                 hasDynExt = true;
+#if defined(_WIN32)
+            if (instanceExtCount == 3u && std::strcmp(ext.extensionName, VK_EXT_FULL_SCREEN_EXCLUSIVE_EXTENSION_NAME) == 0)
+                hasFullScreenExt = true;
+#endif
         }
         if (!hasSwapchain || !hasPush || !hasInterlockExt || !hasDynExt)
         {
@@ -720,12 +768,17 @@ public:
         VkPhysicalDeviceFeatures2 enabled{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
         enabled.pNext = &dynOn;
         enabled.features.fragmentStoresAndAtomics = VK_TRUE;
-        const char *deviceExt[] = {
+        const char *deviceExt[5] = {
             VK_KHR_SWAPCHAIN_EXTENSION_NAME,
             VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME,
             VK_EXT_FRAGMENT_SHADER_INTERLOCK_EXTENSION_NAME,
             VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME,
         };
+        uint32_t deviceExtCount = 4;
+#if defined(_WIN32)
+        if (hasFullScreenExt)
+            deviceExt[deviceExtCount++] = VK_EXT_FULL_SCREEN_EXCLUSIVE_EXTENSION_NAME;
+#endif
         float priority = 1.f;
         VkDeviceQueueCreateInfo queueInfo{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
         queueInfo.queueFamilyIndex = queueFamily;
@@ -735,7 +788,7 @@ public:
         deviceInfo.pNext = &enabled;
         deviceInfo.queueCreateInfoCount = 1;
         deviceInfo.pQueueCreateInfos = &queueInfo;
-        deviceInfo.enabledExtensionCount = 4;
+        deviceInfo.enabledExtensionCount = deviceExtCount;
         deviceInfo.ppEnabledExtensionNames = deviceExt;
         if (failed(vkCreateDevice(physical, &deviceInfo, nullptr, &device), "device"))
             return false;
@@ -1035,7 +1088,7 @@ public:
         {
             if (!createImage(w, h, VK_FORMAT_R8G8B8A8_UNORM,
                              VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
-                                 VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                                 VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_STORAGE_BIT,
                              snap))
                 return;
             snap.view = makeView(snap.image, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT);
@@ -1081,6 +1134,7 @@ public:
                                  VK_PIPELINE_STAGE_TRANSFER_BIT,
                              0, 0, nullptr, 0, nullptr, 2, after);
         snap.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        addOcclusion(*source, snap);
         presentSnap.fbp = source->fbp;
         presentSnap.width = source->width;
         presentSnap.height = source->height;
@@ -1121,7 +1175,7 @@ public:
                 if (!lock.owns_lock())
                     lock.lock();
                 if (!drawRunTriangle(state, v))
-                    return i;
+                    break;
                 continue;
             }
             // Resolves the target, texture and constants for the rest.
@@ -1130,13 +1184,48 @@ public:
             batch.vertices[2] = v[2];
             if (lock.owns_lock())
                 lock.unlock();
-            if (!Draw(batch, ops))
-                return i;
+            if (!drawOne(batch, ops))
+                break;
+        }
+        if (i != 0u && ps2x::remix::active())
+        {
+            if (!lock.owns_lock())
+                lock.lock();
+            traceDraw(state, vertices, i, ops);
         }
         return i;
     }
 
     bool Draw(const GSPrimitiveBatch &batch, const Ops &ops) override
+    {
+        if (!drawOne(batch, ops))
+            return false;
+        if (ps2x::remix::active())
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            traceDraw(batch.state, batch.vertices.data(), batch.state.prim.type == GS_PRIM_SPRITE ? 2u : 3u, ops);
+        }
+        return true;
+    }
+
+    // Hands what was just drawn to ray tracing too, with the texture submit()
+    // found for it.
+    void traceDraw(const GSDrawState &state, const GSVertex *vertices, uint32_t count, const Ops &ops)
+    {
+        const bool fromTarget = lastTexture && lastTexture->copiedFrom != nullptr;
+        if (lastTexture && !fromTarget && !lastTexture->traced && ops.expandTexture)
+        {
+            auto pixels = std::make_shared<ps2x::remix::Pixels>();
+            pixels->width = std::max<uint32_t>(state.textureWidth, 1u);
+            pixels->height = std::max<uint32_t>(state.textureHeight, 1u);
+            pixels->rgba.resize(static_cast<size_t>(pixels->width) * pixels->height);
+            ops.expandTexture(ops.user, state, pixels->rgba.data(), pixels->width, pixels->height);
+            lastTexture->traced = std::move(pixels);
+        }
+        ps2x::remix::draw(state, vertices, count, lastTexture && !fromTarget ? lastTexture->traced : nullptr, fromTarget);
+    }
+
+    bool drawOne(const GSPrimitiveBatch &batch, const Ops &ops)
     {
         std::lock_guard<std::mutex> lock(mu);
         const GSContext &drawCtx = batch.state.context;
@@ -1145,6 +1234,7 @@ public:
         {
             finishedFbp = sceneFbp;
             sceneFbp = drawCtx.frame.fbp;
+            sceneTurned = true;
             ++gameFrames;
             ps2xperf::frame(draws);
             // PS2X_GS_FRAME_TIMES=1: wall time and draws of each block of 50
@@ -1372,6 +1462,7 @@ public:
             return false;
         }
         const NativeWindow parent = nativeWindow(parentWindow);
+        const bool traced = ps2x::remix::present(parentWindow, GsGpuOverlayActive());
         if (GsGpuOverlayActive())
         {
             showChild(false);
@@ -1386,6 +1477,8 @@ public:
         if (!ensureChild(parent) || !ensureSwapchain())
             return false;
         showChild(true);
+        if (traced)
+            return true; // in a window over this one
         if (!target->colorImage.view)
             return false;
         if (target->storageAhead && !unpackColor(*target))
@@ -1685,6 +1778,7 @@ private:
         // Z buffer but never write it (a render-to-texture pass with the depth
         // test off) must not copy their stale depth image back over it.
         bool zWritten = false;
+        uint32_t sceneTriangles = 0; // of this frame: solid, textured and in perspective
         uint64_t drawSerial = 0; // bumped by every draw, for textures copied from this target
         int staleY0 = 0;
         int staleY1 = 0;
@@ -1729,6 +1823,7 @@ private:
         // Copied on the GPU from a render target, as of that target's draw serial.
         const Target *copiedFrom = nullptr;
         uint64_t copiedSerial = 0;
+        std::shared_ptr<const ps2x::remix::Pixels> traced; // for ray tracing, once it was needed
     };
 
     std::mutex mu;
@@ -1838,6 +1933,17 @@ private:
     VkPipeline rasterColorPipelineEarly = VK_NULL_HANDLE;
     VkPipeline packPipeline = VK_NULL_HANDLE;
     VkPipeline unpackPipeline = VK_NULL_HANDLE;
+    struct OcclusionPC // as in gs_vk_occlusion.comp
+    {
+        float focal[2], centre[2], depth[2], nearest, strength;
+        int32_t scale, fineness, pass, view;
+    };
+    VkPipeline occlusionPipeline = VK_NULL_HANDLE;
+    VkDescriptorSetLayout occlusionSetLayout = VK_NULL_HANDLE;
+    VkPipelineLayout occlusionLayout = VK_NULL_HANDLE;
+    Image occlusionImage{};
+    bool sceneTurned = false; // the next draw is the first into another buffer
+    float sceneOffset[2]{};       // XYOFFSET they were drawn with
     VkPipeline resolvePipeline = VK_NULL_HANDLE;
     VkDescriptorSetLayout resolveSetLayout = VK_NULL_HANDLE;
     VkPipelineLayout resolveLayout = VK_NULL_HANDLE;
@@ -1863,6 +1969,7 @@ private:
     VkSampler sampler = VK_NULL_HANDLE;
     VkSampler presentSampler = VK_NULL_HANDLE; // linear, for scaling the frame to the window
     uint32_t activeScale = 1;                   // scale the live targets were made at
+    bool hasFullScreenExt = false;             // VK_EXT_full_screen_exclusive
     VkBuffer overlayBuf = VK_NULL_HANDLE;       // overlay mode readback of the presented frame
     VkDeviceMemory overlayMem = VK_NULL_HANDLE;
     VkDeviceSize overlayCap = 0;
@@ -2685,6 +2792,105 @@ private:
         return true;
     }
 
+    // Darkens the copy of a finished frame by its depth. Movies, loading
+    // screens and menus have no scene, only an old one's depth.
+    void addOcclusion(Target &source, Image &snap)
+    {
+        if (!ps2x::settings::get().ambientOcclusion || !occlusionPipeline || source.sceneTriangles < 300u ||
+            !source.depthView || ps2x::remix::active())
+            return;
+        SceneView scene;
+        {
+            std::lock_guard<std::mutex> lock(g_sceneViewMutex);
+            scene = g_sceneView;
+        }
+        if (scene.depth[1] <= 0.0f || scene.focal[0] == 0.0f || scene.focal[1] == 0.0f)
+            return;
+        // Twice the game's own resolution is enough for something this soft.
+        const uint32_t fineness = std::min(source.scale, 2u);
+        const uint32_t w = source.width * fineness, h = source.height * fineness;
+        if (occlusionImage.image && (occlusionImage.width != w || occlusionImage.height != h))
+        {
+            Grave grave{};
+            grave.coverage = occlusionImage;
+            grave.owner = flight;
+            graves.push_back(grave);
+            occlusionImage = {};
+        }
+        if (!occlusionImage.image)
+        {
+            if (!createImage(w, h, VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT, occlusionImage))
+                return;
+            occlusionImage.view = makeView(occlusionImage.image, VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_ASPECT_COLOR_BIT);
+        }
+        const auto barrier = [](VkImage image, VkImageAspectFlags aspect, VkAccessFlags from, VkAccessFlags to, VkImageLayout before, VkImageLayout after)
+        {
+            VkImageMemoryBarrier out{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+            out.srcAccessMask = from;
+            out.dstAccessMask = to;
+            out.oldLayout = before;
+            out.newLayout = after;
+            out.srcQueueFamilyIndex = out.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            out.image = image;
+            out.subresourceRange = {aspect, 0, 1, 0, 1};
+            return out;
+        };
+        constexpr VkPipelineStageFlags kDepthStages = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+        constexpr VkAccessFlags kShader = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        const VkImageMemoryBarrier before[3] = {
+            barrier(source.depthImage.image, VK_IMAGE_ASPECT_DEPTH_BIT, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+                    VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
+            barrier(snap.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, kShader, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                    VK_IMAGE_LAYOUT_GENERAL),
+            barrier(occlusionImage.image, VK_IMAGE_ASPECT_COLOR_BIT, kShader, kShader, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL)};
+        vkCmdPipelineBarrier(cmd,
+                             kDepthStages | VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                                 VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 3, before);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, occlusionPipeline);
+        const VkDescriptorImageInfo images[3] = {{sampler, source.depthView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+                                                 {VK_NULL_HANDLE, occlusionImage.view, VK_IMAGE_LAYOUT_GENERAL},
+                                                 {VK_NULL_HANDLE, snap.view, VK_IMAGE_LAYOUT_GENERAL}};
+        VkWriteDescriptorSet writes[3]{};
+        for (uint32_t i = 0; i < 3u; ++i)
+        {
+            writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            writes[i].dstBinding = i;
+            writes[i].descriptorCount = 1;
+            writes[i].descriptorType = i == 0u ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+            writes[i].pImageInfo = &images[i];
+        }
+        vkCmdPushDescriptorSetKHR(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, occlusionLayout, 0, 3, writes);
+        static const bool s_view = std::getenv("PS2X_GS_OCCLUSION_VIEW") != nullptr; // testing: the occlusion alone
+        OcclusionPC pc{{scene.focal[0], scene.focal[1]},
+                       {scene.centre[0] - sceneOffset[0], scene.centre[1] - sceneOffset[1]},
+                       {scene.depth[0], scene.depth[1]},
+                       scene.nearest * 1.02f,
+                       0.85f,
+                       static_cast<int32_t>(source.scale),
+                       static_cast<int32_t>(fineness),
+                       0,
+                       s_view ? 1 : 0};
+        vkCmdPushConstants(cmd, occlusionLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+        vkCmdDispatch(cmd, (w + 7u) / 8u, (h + 7u) / 8u, 1);
+        const VkImageMemoryBarrier between = barrier(occlusionImage.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+                                                     VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &between);
+        pc.pass = 1;
+        vkCmdPushConstants(cmd, occlusionLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+        vkCmdDispatch(cmd, (snap.width + 7u) / 8u, (snap.height + 7u) / 8u, 1);
+        const VkImageMemoryBarrier after[2] = {
+            barrier(source.depthImage.image, VK_IMAGE_ASPECT_DEPTH_BIT, VK_ACCESS_SHADER_READ_BIT,
+                    VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL),
+            barrier(snap.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT,
+                    VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)};
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             kDepthStages | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                                 VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             0, 0, nullptr, 0, nullptr, 2, after);
+    }
+
     bool unpackColor(Target &slot)
     {
         if (!slot.colorImage.view || !slot.image.view || !unpackPipeline)
@@ -3110,6 +3316,31 @@ private:
                 std::fprintf(stderr, "gs vulkan: internal resolution x%u%s\n", resolvePipeline ? gsScale() : 1u,
                              resolvePipeline ? "" : " (resolve pipeline failed, native)");
         }
+        {
+            VkDescriptorSetLayoutBinding bindings[3]{};
+            for (uint32_t i = 0; i < 3u; ++i)
+            {
+                bindings[i].binding = i;
+                bindings[i].descriptorType = i == 0u ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+                bindings[i].descriptorCount = 1;
+                bindings[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+            }
+            VkDescriptorSetLayoutCreateInfo setInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+            setInfo.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
+            setInfo.bindingCount = 3;
+            setInfo.pBindings = bindings;
+            VkPushConstantRange range{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(OcclusionPC)};
+            VkPipelineLayoutCreateInfo layout{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+            layout.setLayoutCount = 1;
+            layout.pSetLayouts = &occlusionSetLayout;
+            layout.pushConstantRangeCount = 1;
+            layout.pPushConstantRanges = &range;
+            // Without it the setting does nothing.
+            if (failed(vkCreateDescriptorSetLayout(device, &setInfo, nullptr, &occlusionSetLayout), "occlusion set") ||
+                failed(vkCreatePipelineLayout(device, &layout, nullptr, &occlusionLayout), "occlusion layout") ||
+                !makeComputePipe(kGsVkOcclusion, sizeof(kGsVkOcclusion), occlusionLayout, occlusionPipeline, "occlusion pipeline"))
+                occlusionPipeline = VK_NULL_HANDLE;
+        }
         if (!createImage(kMaxTarget, kMaxTarget, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, rasterDummy))
             return false;
         rasterDummy.view = makeView(rasterDummy.image, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT);
@@ -3342,6 +3573,14 @@ private:
         info.preTransform = caps.currentTransform;
         info.presentMode = mode;
         info.clipped = VK_TRUE;
+#if defined(_WIN32)
+        // Never exclusive full screen: that hides the host's window, where the
+        // options menu is (see the fullscreen setting in ps2_runtime.cpp).
+        VkSurfaceFullScreenExclusiveInfoEXT shared{VK_STRUCTURE_TYPE_SURFACE_FULL_SCREEN_EXCLUSIVE_INFO_EXT};
+        shared.fullScreenExclusive = VK_FULL_SCREEN_EXCLUSIVE_DISALLOWED_EXT;
+        if (hasFullScreenExt)
+            info.pNext = &shared;
+#endif
         const VkCompositeAlphaFlagBitsKHR alphas[] = {
             VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,
             VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR,
@@ -4580,6 +4819,7 @@ private:
         slot->live = !feedback;
         slot->stale = false;
         slot->copiedFrom = nullptr;
+        slot->traced.reset();
         slot->content = content;
         slot->key = key;
         slot->texa = texa;
@@ -4590,6 +4830,8 @@ private:
         return slot;
     }
 
+    Texture *lastTexture = nullptr; // of the last submit()
+
     // What submit() resolved for the first triangle of a DrawTriangles run.
     struct Run
     {
@@ -4598,6 +4840,7 @@ private:
         Texture *texture = nullptr;
         uint32_t sx0 = 0, sy0 = 0, sx1 = 0, sy1 = 0;
         bool ready = false;
+        bool scene = false;
     } run;
 
     // submit()'s triangle path with everything but the vertices known.
@@ -4674,6 +4917,7 @@ private:
         target.dirtyY1 = std::max(target.dirtyY1, maxY);
         ++target.drawSerial;
         ++draws;
+        target.sceneTriangles += run.scene;
         return true;
     }
 
@@ -4750,9 +4994,11 @@ private:
         if (!flushCpuStale(*target, ops))
             return false;
         Texture *texture = nullptr;
+        lastTexture = nullptr;
         if (state.prim.tme)
         {
             texture = findTexture(state, ops, *target);
+            lastTexture = texture;
             if (!texture || !texture->image.view)
             {
                 noteReject("texture");
@@ -4975,6 +5221,22 @@ private:
         cb.sprite = kind == GS_PRIM_SPRITE ? 1u : 0u;
         cb.iip = state.prim.iip ? 1u : 0u;
         cb.tail[0] = target->scale;
+        if (target->fbp == sceneFbp && sceneTurned)
+        {
+            sceneTurned = false;
+            target->sceneTriangles = 0u;
+        }
+        const bool scene = kind != GS_PRIM_SPRITE && state.prim.tme && !state.prim.fst && cb.zwrite != 0u && cb.ztest >= 2u &&
+                           target->fbp == sceneFbp && !(texture && texture->copiedFrom);
+        if (scene)
+        {
+            ++target->sceneTriangles;
+            sceneOffset[0] = static_cast<float>(ofx);
+            sceneOffset[1] = static_cast<float>(ofy);
+            if (ps2x::settings::get().bumpMaps)
+                cb.tail[1] = kBumpPercent;
+        }
+        run.scene = scene;
         const uint32_t groupsX = (static_cast<uint32_t>(maxX - minX) + 8u) / 8u;
         const uint32_t groupsY = (static_cast<uint32_t>(maxY - minY) + 8u) / 8u;
         const uint32_t sx0 = std::min<uint32_t>(ctx.scissor.x0, target->width - 1u);
@@ -5028,5 +5290,6 @@ std::unique_ptr<GsGpuRaster> CreateVulkanGsRaster()
 
 // No Vulkan renderer on this system.
 void ps2xSetPresentAspectOverride(double) {}
+void ps2xSetSceneView(float, float, float, float, float, float, float) {}
 
 #endif
