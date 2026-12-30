@@ -1,0 +1,3 @@
+# Bash and cmd each need their own line endings, whatever Git is set to.
+*.sh text eol=lf
+*.cmd text eol=crlf

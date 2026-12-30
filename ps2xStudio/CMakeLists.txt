@@ -11,29 +11,25 @@ include(FetchContent)
 FetchContent_Declare(
     imgui
     GIT_REPOSITORY https://github.com/ocornut/imgui.git
-    GIT_TAG        docking
-    GIT_SHALLOW    TRUE
+    GIT_TAG        b1bcb12a624af7509894c8e77dd47416997777fa # v1.92.7-docking
 )
 
 FetchContent_Declare(
     imgui_colortextedit
     GIT_REPOSITORY https://github.com/BalazsJako/ImGuiColorTextEdit.git
-    GIT_TAG        master
-    GIT_SHALLOW    TRUE
+    GIT_TAG        ca2f9f1462e3b60e56351bc466acda448c5ea50d # master
 )
 
 FetchContent_Declare(
     imgui_club
     GIT_REPOSITORY https://github.com/ocornut/imgui_club.git
-    GIT_TAG        main
-    GIT_SHALLOW    TRUE
+    GIT_TAG        b083116866e05e0d4bccb2c7f28d94a76ee4965e # main
 )
 
 FetchContent_Declare(
     imgui_file_dialog
     GIT_REPOSITORY https://github.com/aiekick/ImGuiFileDialog.git
-    GIT_TAG        v0.6.8 # master renamed its functions
-    GIT_SHALLOW    TRUE
+    GIT_TAG        ee77f190861193a995435c388682f1512f6fd29a # v0.6.8; master renamed its functions
 )
 
 set(SDL_TEST OFF CACHE BOOL "" FORCE)
@@ -44,8 +40,7 @@ set(SDL_STATIC ON CACHE BOOL "" FORCE)
 FetchContent_Declare(
     SDL2
     GIT_REPOSITORY https://github.com/libsdl-org/SDL.git
-    GIT_TAG        release-2.32.10
-    GIT_SHALLOW    TRUE
+    GIT_TAG        5d249570393f7a37e037abf22cd6012a4cc56a71 # release-2.32.10
 )
 
 set(SDL_SHARED ON  CACHE BOOL "" FORCE)

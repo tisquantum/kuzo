@@ -12,7 +12,7 @@ jobs:
     name: linux-${{ matrix.compiler }}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           submodules: recursive
 
@@ -50,15 +50,20 @@ jobs:
     name: windows-msvc-${{ matrix.target_arch }}
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           submodules: recursive
       
-      - uses: lukka/get-cmake@latest
+      - uses: lukka/get-cmake@bfa51c43844b33e09e8759b33b95d6b66f879944 # latest
 
-      - uses: TheMrMilchmann/setup-msvc-dev@v4
+      - uses: TheMrMilchmann/setup-msvc-dev@b01428496a7be6ea8716337c299ffccc9fadc0c8 # v4
         with:
           arch: ${{ matrix.arch }}
+
+      # FFmpeg's build needs these; pacman checks their signatures.
+      - name: Tools for FFmpeg
+        shell: cmd
+        run: C:\msys64\usr\bin\pacman.exe -Sy --noconfirm --needed make nasm diffutils
 
       - name: Build
         shell: cmd
@@ -71,7 +76,7 @@ jobs:
         run: |
           .\build\ps2xTest\Release\ps2x_tests.exe
       - name: Upload artifact
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: PS2Recomp - Windows
           path: |

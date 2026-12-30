@@ -3,7 +3,7 @@ or dist/kuzo-<version>-linux-x64.tar.xz.
 
     python tools/package.py 0.1.0 [--build out/build] [--llvm "C:/Program Files/LLVM"] [--ffmpeg <folder>]
 
-On Linux, --ffmpeg is the folder that tools/build_ffmpeg_linux.sh made.
+On Linux, --ffmpeg is the folder that tools/build_ffmpeg.sh made.
 
 The release holds no game code: players make it from their own disc, with the
 kit (recompiler, settings, headers) and the parts of Clang that go in here.
@@ -85,7 +85,7 @@ def imports(path):
 
 
 def dlls(exe, build):
-    ffmpeg = build / "ThirdParty" / "ffmpeg-prefix" / "src" / "ffmpeg_external" / "bin"
+    ffmpeg = build / "ThirdParty" / "ffmpeg" / "bin"
     here = {p.name.lower(): p for folder in (ffmpeg, exe.parent) if folder.exists() for p in folder.glob("*.dll")}
     found, queue = {}, [exe]
     while queue:

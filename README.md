@@ -72,7 +72,9 @@ Saves, settings, screenshots and logs are in `%LOCALAPPDATA%\Kuzo`, or `~/.local
 
 This builds Kuzo itself, not the game: `kuzo.exe` does that from your disc, as in the release. On
 Windows you need Visual Studio 2022 with C++, CMake 3.21 and [LLVM](https://github.com/llvm/llvm-project/releases)
-in its usual place (`C:\Program Files\LLVM`), which is where Kuzo finds Clang.
+in its usual place (`C:\Program Files\LLVM`), which is where Kuzo finds Clang. The first build also makes
+the few parts of [FFmpeg](https://ffmpeg.org) that the movies need, from its source. That takes a few minutes
+and [MSYS2](https://www.msys2.org) with `pacman -S --needed make nasm diffutils`.
 
 ```bat
 cmake -S . -B out/build -DCMAKE_BUILD_TYPE=Release

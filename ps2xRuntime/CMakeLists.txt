@@ -78,7 +78,7 @@ else()
     FetchContent_Declare(
         raylib
         GIT_REPOSITORY "https://github.com/raysan5/raylib.git"
-        GIT_TAG "5.5" # we will migrate to 4.2.0 later, trust me it will be better
+        GIT_TAG c1ab645ca298a2801097931d1079b10ff7eb9df8 # 5.5
         GIT_PROGRESS TRUE
     )
     FetchContent_MakeAvailable(raylib)
@@ -87,8 +87,7 @@ else()
         FetchContent_Declare(
             imgui
             GIT_REPOSITORY https://github.com/ocornut/imgui.git
-            GIT_TAG "v1.92.7-docking"
-            GIT_SHALLOW TRUE
+            GIT_TAG b1bcb12a624af7509894c8e77dd47416997777fa # v1.92.7-docking
         )
         FetchContent_GetProperties(imgui)
 
@@ -110,8 +109,7 @@ else()
         FetchContent_Declare(
             rlImGui
             GIT_REPOSITORY https://github.com/raylib-extras/rlImGui.git
-            GIT_TAG "Raylib_5_5"
-            GIT_SHALLOW TRUE
+            GIT_TAG 118221c8a532501a3c2c236b62950877cbefc2b4 # Raylib_5_5
         )
         FetchContent_GetProperties(rlImGui)
 
@@ -254,34 +252,31 @@ if(NOT PS2X_ENABLE_FFMPEG)
     message(STATUS "FFmpeg disabled; MPEG video decode falls back to stub frames")
     add_library(ffmpeg INTERFACE)
 elseif(WIN32)
-    include(ExternalProject)
+    # Built from the FFmpeg project's source release, whose fingerprint the script checks.
+    set(FFMPEG_DIR "${CMAKE_BINARY_DIR}/ThirdParty/ffmpeg")
+    set(FFMPEG_INCLUDE_DIR "${FFMPEG_DIR}/include")
+    set(FFMPEG_LIB_DIR "${FFMPEG_DIR}/bin")
+    set(FFMPEG_BIN_DIR "${FFMPEG_DIR}/bin")
+    set(FFMPEG_SCRIPTS "${CMAKE_CURRENT_SOURCE_DIR}/../tools")
+    file(MAKE_DIRECTORY "${FFMPEG_INCLUDE_DIR}")
 
-    set(FFMPEG_PREBUILT_TAG "n7.1-241205")
-    set(FFMPEG_PREBUILT_URL
-        "https://github.com/System233/ffmpeg-msvc-prebuilt/releases/download/${FFMPEG_PREBUILT_TAG}/ffmpeg-${FFMPEG_PREBUILT_TAG}-lgpl-amd64-shared.zip")
-
-    set(FFMPEG_PREFIX_DIR "${CMAKE_BINARY_DIR}/ThirdParty/ffmpeg-prefix")
-    set(FFMPEG_SOURCE_DIR "${FFMPEG_PREFIX_DIR}/src/ffmpeg_external")
-    set(FFMPEG_INCLUDE_DIR "${FFMPEG_SOURCE_DIR}/include")
-    set(FFMPEG_LIB_DIR "${FFMPEG_SOURCE_DIR}/bin")
-    set(FFMPEG_BIN_DIR "${FFMPEG_SOURCE_DIR}/bin")
-
-    ExternalProject_Add(ffmpeg_external
-        URL "${FFMPEG_PREBUILT_URL}"
-        DOWNLOAD_EXTRACT_TIMESTAMP TRUE
-        PREFIX "${FFMPEG_PREFIX_DIR}"
-        CONFIGURE_COMMAND ""
-        BUILD_COMMAND ""
-        INSTALL_COMMAND ""
-        BUILD_BYPRODUCTS
+    add_custom_command(
+        OUTPUT "${FFMPEG_DIR}/built.txt"
+        BYPRODUCTS
         "${FFMPEG_LIB_DIR}/avcodec.lib"
         "${FFMPEG_LIB_DIR}/avformat.lib"
         "${FFMPEG_LIB_DIR}/avutil.lib"
         "${FFMPEG_LIB_DIR}/swresample.lib"
         "${FFMPEG_LIB_DIR}/swscale.lib"
+        COMMAND "${FFMPEG_SCRIPTS}/build_ffmpeg_windows.cmd" "${FFMPEG_DIR}"
+        COMMAND "${CMAKE_COMMAND}" -E touch "${FFMPEG_DIR}/built.txt"
+        DEPENDS "${FFMPEG_SCRIPTS}/build_ffmpeg.sh" "${FFMPEG_SCRIPTS}/build_ffmpeg_windows.cmd"
+        COMMENT "Building FFmpeg from its source"
+        VERBATIM
     )
+    add_custom_target(ffmpeg_external DEPENDS "${FFMPEG_DIR}/built.txt")
 
-    # Link against the import libraries shipped with the Windows DLLs.
+    # Link against the import libraries of the DLLs.
     add_library(ffmpeg_avcodec STATIC IMPORTED GLOBAL)
     set_target_properties(ffmpeg_avcodec PROPERTIES
         IMPORTED_LOCATION "${FFMPEG_LIB_DIR}/avcodec.lib"
