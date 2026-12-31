@@ -3,6 +3,7 @@
 #include "runtime/ps2_settings.h"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 
 namespace ps2x::remix
@@ -61,7 +62,7 @@ namespace ps2x::remix
         struct Vertex // as the GS has it, without the drawing offset
         {
             float x, y, z, s, t, q;
-            uint32_t rgba;
+            uint32_t rgba, fog; // 255 is none
         };
 
         struct State
@@ -84,6 +85,7 @@ namespace ps2x::remix
         {
             std::vector<Vertex> vertices;
             std::vector<Batch> batches;
+            uint32_t fogColour = 0; // as Direct3D has it
             Camera camera;
             std::vector<Camera> cameras; // all that were built for it
             void clear()
@@ -176,18 +178,26 @@ namespace ps2x::remix
                 if (!testLibrary())
                 {
                     // Remix ends the program when it can't go on. If that
-                    // happened the last time, the game comes without it.
-                    std::error_code ec;
-                    if (fs::remove(startingFile(), ec))
+                    // happened the last time, it gets a second try with as
+                    // little as possible, and then the game comes without it.
+                    std::string last;
+                    if (std::ifstream in(startingFile()); in)
+                        std::getline(in, last);
+                    const bool safe = !last.empty();
+                    if (last == kSafely)
                     {
+                        std::error_code ec;
+                        fs::remove(startingFile(), ec);
                         ps2x::settings::Values values = ps2x::settings::get();
                         values.rayTracing = false;
                         ps2x::settings::set(values);
-                        return refuse("Ray tracing is off again: RTX Remix ended the game while it was starting. "
+                        return refuse("Ray tracing is off again: RTX Remix ended the game twice while it was starting. "
                                       "It needs a graphics card with ray tracing and a current driver.");
                     }
-                    std::ofstream(startingFile()) << "RTX Remix is starting\n";
-                    configure();
+                    std::ofstream(startingFile()) << (safe ? kSafely : "RTX Remix is starting") << '\n';
+                    if (safe)
+                        std::fprintf(stderr, "[remix] it ended the game the last time, so it starts with less\n");
+                    configure(safe);
                     SetDllDirectoryW((runtimeFolder() / ".trex").c_str()); // the libraries it loads later
                 }
                 const HMODULE module = LoadLibraryExW(library.c_str(), nullptr, library.is_absolute() ? LOAD_WITH_ALTERED_SEARCH_PATH : 0);
@@ -245,6 +255,7 @@ namespace ps2x::remix
                 if (FAILED(m_device->BeginScene()))
                     return true;
                 setCamera(frame);
+                measureFog(frame);
                 // What is flat goes on top, except what the scene covers: the
                 // game clears the picture and its depth with sprites.
                 m_flats.clear();
@@ -278,7 +289,7 @@ namespace ps2x::remix
                     return refuse("RTX Remix stopped working");
                 if (!testLibrary())
                     shoot(false);
-                if (!m_started && !testLibrary() && m_frames > 10u)
+                if (!m_started && !testLibrary() && m_frames > 600u)
                 {
                     m_started = true;
                     std::error_code ec;
@@ -306,12 +317,19 @@ namespace ps2x::remix
 
             // Starting values. What the player changes in Remix's own menu is
             // saved in rtx.conf in the data folder, which this never touches.
-            void configure()
+            static constexpr const char *kSafely = "RTX Remix is starting safely";
+
+            void configure(bool safe)
             {
                 const fs::path file = runtimeFolder() / "kuzo.conf";
                 std::ofstream(file) << "# Written by Kuzo each time ray tracing starts.\n"
                                        "rtx.zUp = False\n"
-                                       "rtx.skyBrightness = 5\n"
+                                       "rtx.skyBrightness = 1.7\n"
+                                       "rtx.lightConversionDistantLightFixedIntensity = 2.5\n"
+                                       "d3d9.maxEnabledLights = 256\n" // it has room for 8 otherwise
+                                       // Frame generation is made for whole windows, and
+                                       // cards of the 40 and 50 series would have it on.
+                                       "rtx.dlfg.enable = False\n"
                                        "rtx.leftHandedCoordinateSystem = True\n"
                                        "rtx.sceneScale = 0.0167\n" // Rau is 2.8 units tall
                                        "rtx.uniqueObjectDistance = 5\n"
@@ -319,11 +337,22 @@ namespace ps2x::remix
                                        "rtx.fallbackLightMode = 2\n"
                                        "rtx.fallbackLightType = 1\n"
                                        "rtx.fallbackLightRadius = 0.3\n"
-                                       "rtx.fallbackLightRadiance = 3, 2.8, 2.6\n"
+                                       "rtx.fallbackLightRadiance = 0.5, 0.5, 0.5\n"
+                                       // The same light all the time, or shade would be lifted until
+                                       // what is lit burns out.
+                                       "rtx.autoExposure.enabled = False\n"
+                                       "rtx.volumetrics.enable = False\n" // the game's own fog instead
+                                       "rtx.fogColorScale = 1.6\n"
                                        "rtx.fallbackLightPositionOffset = 0, 0.8, 0\n"
                                        "rtx.lightConversionSphereLightFixedRadius = 0.15\n"
-                                       "rtx.orthographicIsUI = True\n";
+                                       "rtx.orthographicIsUI = True\n"
+                                    << (safe ? "rtx.graphicsPreset = 3\n"
+                                               "rtx.isShaderExecutionReorderingSupported = False\n"
+                                               "rtx.opacityMicromap.enable = False\n"
+                                             : "")
+                                    << (std::getenv("PS2X_REMIX_CONF") ? std::getenv("PS2X_REMIX_CONF") : "") << '\n'; // tests only
                 SetEnvironmentVariableW(L"DXVK_RTX_CONFIG_FILE", file.c_str());
+                SetEnvironmentVariableW(L"RTX_DLFG_ENABLE", L"0"); // counts for more than what Remix has saved
             }
 
             // The part of the window with the game's picture. True when it changed.
@@ -375,8 +404,10 @@ namespace ps2x::remix
             static bool inSky(const Frame &frame, const Batch &batch)
             {
                 const Vertex &v = frame.vertices[batch.first];
-                return !batch.state.sprite && !batch.state.fst && batch.texture && batch.state.depthTest >= 2u && v.z < 1.0f && v.q > 1.0e-6f &&
-                       v.q * frame.camera.farthest > 2.0f;
+                if (batch.state.sprite || batch.state.depthTest < 2u || v.z >= 1.0f)
+                    return false;
+                // A backdrop without a picture is a sky too: the mist of the forest.
+                return !batch.texture || (!batch.state.fst && v.q > 1.0e-6f && v.q * frame.camera.farthest > 2.0f);
             }
 
             static bool inScene(const Frame &frame, const Batch &batch)
@@ -419,10 +450,12 @@ namespace ps2x::remix
                         frame.camera = camera;
                     }
                 }
-                if (best)
-                    m_camera = frame.camera;
-                else if (m_camera.valid && matches(m_camera)) // a view that didn't move isn't built again
+                // A view that stands still isn't built again: while a scroll with
+                // a hint is up, only the scroll's own camera is.
+                if (m_camera.valid && matches(m_camera) > best)
                     frame.camera = m_camera;
+                else if (best)
+                    m_camera = frame.camera;
             }
 
             // Tests only: the picture, from this device's own buffer.
@@ -665,11 +698,51 @@ namespace ps2x::remix
                 }
             }
 
+            // The game gives each vertex its fog. Remix wants to know where the
+            // fog starts and ends, so that is the line through all of them.
+            void measureFog(const Frame &frame)
+            {
+                double n = 0.0, sumX = 0.0, sumY = 0.0, sumXX = 0.0, sumXY = 0.0;
+                for (const Batch &batch : frame.batches)
+                {
+                    if (!batch.state.fog || !batch.texture || batch.state.fst || !inScene(frame, batch))
+                        continue;
+                    for (uint32_t i = 0; i < batch.count; ++i)
+                    {
+                        const Vertex &v = frame.vertices[batch.first + i];
+                        if (v.fog == 0u || v.fog >= 254u || v.q < 1.0e-6f)
+                            continue;
+                        const double x = 1.0 / v.q, y = v.fog / 255.0;
+                        n += 1.0;
+                        sumX += x;
+                        sumY += y;
+                        sumXX += x * x;
+                        sumXY += x * y;
+                    }
+                }
+                const double spread = n * sumXX - sumX * sumX;
+                const double slope = n > 50.0 && spread > 1.0e-3 ? (n * sumXY - sumX * sumY) / spread : 0.0;
+                m_fogged = slope < -1.0e-5;
+                if (!m_fogged)
+                    return;
+                const float start = static_cast<float>((1.0 - (sumY - slope * sumX) / n) / slope), end = static_cast<float>(-(sumY - slope * sumX) / n / slope);
+                // It is mixed with light, not with the colours of a screen.
+                const auto light = [&](int shift) { return static_cast<int>(std::pow(static_cast<float>((frame.fogColour >> shift) & 255u) / 255.0f, 2.2f) * 255.0f + 0.5f); };
+                m_device->SetRenderState(D3DRS_FOGCOLOR, D3DCOLOR_XRGB(light(16), light(8), light(0)));
+                m_device->SetRenderState(D3DRS_FOGTABLEMODE, D3DFOG_LINEAR);
+                m_device->SetRenderState(D3DRS_FOGSTART, std::bit_cast<DWORD>(start));
+                m_device->SetRenderState(D3DRS_FOGEND, std::bit_cast<DWORD>(end));
+                m_fogStart = start;
+                m_fogEnd = end;
+            }
+
             void drawScene(const Frame &frame, const Batch &batch, bool sky)
             {
                 if (!setState(batch, true, sky))
                     return;
+                m_device->SetRenderState(D3DRS_FOGENABLE, m_fogged && !sky);
                 m_points.clear();
+                m_fading.clear();
                 for (uint32_t i = 0; i + 2u < batch.count; i += 3u)
                 {
                     SceneVertex out[3];
@@ -691,17 +764,45 @@ namespace ps2x::remix
                     // Solid ones ignore how far they have faded, except entirely.
                     if (batch.state.blend && batch.state.depthWrite && good && !sky)
                     {
-                        good = false;
+                        uint32_t most = 0, least = 255;
                         for (uint32_t k = 0; k < 3u; ++k)
                         {
-                            good = good || (frame.vertices[batch.first + i + k].rgba >> 24) > 64u;
-                            if ((batch.state.alpha & 0xFFu) == 0x44u)
-                                out[k].colour |= 0xFF000000u;
+                            const uint32_t alpha = frame.vertices[batch.first + i + k].rgba >> 24;
+                            most = std::max(most, alpha);
+                            least = std::min(least, alpha);
+                        }
+                        good = most > 2u;
+                        if ((batch.state.alpha & 0xFFu) == 0x44u)
+                        {
+                            // On its way out of view: what is behind shows
+                            // through, which is the mist of the forest.
+                            if (good && least < 112u)
+                            {
+                                m_fading.insert(m_fading.end(), out, out + 3);
+                                continue;
+                            }
+                            for (SceneVertex &p : out)
+                                p.colour |= 0xFF000000u;
                         }
                     }
                     if (good)
                         m_points.insert(m_points.end(), out, out + 3);
                 }
+                finishScene(batch, sky);
+                if (m_fading.empty())
+                    return;
+                m_points.swap(m_fading);
+                m_device->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
+                m_device->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+                m_device->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
+                m_device->SetRenderState(D3DRS_BLENDOP, D3DBLENDOP_ADD);
+                m_device->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
+                m_device->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
+                finishScene(batch, false);
+            }
+
+            void finishScene(const Batch &batch, bool sky)
+            {
                 if (m_points.empty())
                     return;
                 addNormals();
@@ -810,6 +911,7 @@ namespace ps2x::remix
             {
                 if (!setState(batch, false))
                     return;
+                m_device->SetRenderState(D3DRS_FOGENABLE, FALSE);
                 m_points.clear();
                 const float width = static_cast<float>(batch.state.width), height = static_cast<float>(batch.state.height);
                 bool skip = false;
@@ -841,14 +943,16 @@ namespace ps2x::remix
 
             // The game has no lights to pass on: its levels have light and
             // shade painted into their colours. So where a surface is painted
-            // brighter than all around it, a light was near, and gets put back
-            // there in that colour. The level is kept as cells of a grid, seen
+            // bright, a light was near, and gets put back there in that colour:
+            // some everywhere, more where it is brighter than all around it.
+            // Remix takes the paint out of the surfaces itself. The level is kept as cells of a grid, seen
             // or not, since a light behind the camera shines all the same.
             static constexpr float kCell = 5.0f;
             static constexpr float kKeep = 90.0f; // from the camera
-            static constexpr size_t kLights = 40;
+            static constexpr size_t kLights = 250;
             static constexpr float kReach = 70.0f;
-            static constexpr float kSun = 2.0f;
+            static constexpr float kNear = 25.0f;
+            static constexpr float kSkylight = 0.25f; // reaches every place, painted dark or not
 
             struct Cell
             {
@@ -893,6 +997,9 @@ namespace ps2x::remix
                 }
             }
 
+            // The surfaces have the painted colour too, so the light has less of it.
+            static float tint(float colour) { return 0.65f + 0.35f * colour; }
+
             void addLights()
             {
                 for (auto it = m_cells.begin(); it != m_cells.end();)
@@ -916,7 +1023,7 @@ namespace ps2x::remix
                         for (int c = 0; c < 3; ++c)
                         {
                             cell.colour[c] += (cell.sum[c] / cell.weight - cell.colour[c]) * now;
-                            cell.place[c] += (cell.sum[3 + c] / cell.weight + cell.sum[6 + c] / length * 1.2f - cell.place[c]) * now;
+                            cell.place[c] += (cell.sum[3 + c] / cell.weight + cell.sum[6 + c] / length * 2.2f - cell.place[c]) * now;
                         }
                         cell.level = std::max(cell.colour[0], std::max(cell.colour[1], cell.colour[2]));
                     }
@@ -941,9 +1048,10 @@ namespace ps2x::remix
                 struct Found
                 {
                     Cell *cell;
-                    float worth;
+                    float worth, power; // squared
                 };
                 std::vector<Found> found;
+                std::map<CellKey, size_t> groups;
                 for (auto &[key, cell] : m_cells)
                 {
                     bool peak = cell.level > least;
@@ -953,17 +1061,41 @@ namespace ps2x::remix
                         const auto other = n == 13 ? m_cells.end() : m_cells.find(by);
                         peak = other == m_cells.end() || other->second.level < cell.level || (other->second.level == cell.level && by < key);
                     }
-                    const float wanted = peak ? cell.level : 0.0f;
+                    const float wanted = cell.level > 0.0f ? kSkylight + (peak ? 0.6f : 0.4f) * cell.level : 0.0f;
                     cell.shining += (wanted - cell.shining) * 0.08f;
                     if (cell.shining < 0.01f)
                         continue;
                     float away = 1.0f;
                     for (int c = 0; c < 3; ++c)
                         away += (cell.place[c] - m_eye[c]) * (cell.place[c] - m_eye[c]);
-                    found.push_back({&cell, cell.shining * cell.shining / away});
+                    const float power = cell.shining * cell.shining;
+                    if (away < kNear * kNear)
+                    {
+                        found.push_back({&cell, power / away, power});
+                        continue;
+                    }
+                    // Far away, one light does for the eight cells of a larger one.
+                    const auto [group, first] = groups.try_emplace(CellKey{key[0] >> 1, key[1] >> 1, key[2] >> 1}, found.size());
+                    if (first)
+                    {
+                        found.push_back({&cell, power / away, power});
+                        continue;
+                    }
+                    Found &one = found[group->second];
+                    if (cell.shining > one.cell->shining)
+                        one.cell = &cell;
+                    one.power += power;
+                    one.worth += power / away;
                 }
                 std::sort(found.begin(), found.end(), [](const Found &a, const Found &b) { return a.worth > b.worth; });
                 found.resize(std::min(found.size(), kLights));
+                D3DLIGHT9 sun{};
+                sun.Type = D3DLIGHT_DIRECTIONAL;
+                const float power = 1.0f / std::max(average * count, 1.0e-6f);
+                sun.Diffuse = {tint(sum[0] * power), tint(sum[1] * power), tint(sum[2] * power), 1.0f};
+                sun.Direction = {-0.45f, -1.0f, 0.35f};
+                m_device->SetLight(kLights, &sun);
+                m_device->LightEnable(kLights, outside);
                 for (DWORD i = 0; i < std::max<size_t>(found.size(), m_lights); ++i)
                 {
                     m_device->LightEnable(i, i < found.size());
@@ -973,22 +1105,15 @@ namespace ps2x::remix
                     D3DLIGHT9 light{};
                     light.Type = D3DLIGHT_POINT;
                     const float top = std::max(cell.level, 0.01f);
-                    light.Diffuse = {cell.colour[0] / top, cell.colour[1] / top, cell.colour[2] / top, 1.0f};
+                    light.Diffuse = {tint(cell.colour[0] / top), tint(cell.colour[1] / top), tint(cell.colour[2] / top), 1.0f};
                     light.Position = {cell.place[0], cell.place[1], cell.place[2]};
                     // Remix takes a light without falloff to reach its range,
                     // and works out the power that takes.
-                    light.Range = kReach * cell.shining;
+                    light.Range = kReach * std::sqrt(found[i].power);
                     light.Attenuation0 = 1.0f;
                     m_device->SetLight(i, &light);
                 }
                 m_lights = found.size();
-                D3DLIGHT9 sun{};
-                sun.Type = D3DLIGHT_DIRECTIONAL;
-                const float power = kSun * m_outside * average / std::max(average * count, 1.0e-6f);
-                sun.Diffuse = {sum[0] * power, sum[1] * power, sum[2] * power, 1.0f};
-                sun.Direction = {-0.45f, -1.0f, 0.35f};
-                m_device->SetLight(kLights, &sun);
-                m_device->LightEnable(kLights, outside);
             }
 
             // Remix draws a sky itself, which only works from a vertex buffer.
@@ -1035,6 +1160,7 @@ namespace ps2x::remix
                 std::fprintf(stderr, "[remix] %.1f fps, %zu lights, %d without a camera, %zu batches %zu vertices, camera %d scale %.1f %.1f centre %.1f %.1f depth %.1f %.1f near %.3f far %.1f\n",
                              m_drawn / seconds, m_lights, std::exchange(m_unplaced, 0), frame.batches.size(), frame.vertices.size(), c.valid, c.scale[0], c.scale[1], c.centre[0],
                              c.centre[1], c.depthC, c.depthD, c.nearest, c.farthest);
+                std::fprintf(stderr, "[remix]   fog %d %06x from %.1f to %.1f\n", m_fogged, frame.fogColour & 0xFFFFFFu, m_fogStart, m_fogEnd);
                 for (const Camera &built : frame.cameras)
                     std::fprintf(stderr, "[remix]   built scale %.1f %.1f depth %.2f %.2f near %.3f far %.1f at %.2f %.2f %.2f\n", built.scale[0], built.scale[1],
                                  built.depthC, built.depthD, built.nearest, built.farthest, built.toWorld[12], built.toWorld[13], built.toWorld[14]);
@@ -1055,10 +1181,10 @@ namespace ps2x::remix
                             place = (place ^ (static_cast<uint64_t>(t[k].x * 16.0f) << 32 | static_cast<uint64_t>(t[k].y * 16.0f) << 16 | static_cast<uint64_t>(t[k].z))) * 0x9E3779B97F4A7C15ull;
                         again += !seen.insert(place).second;
                     }
-                    std::fprintf(stderr, "[remix]   %s %4u tex %4ux%-4u blend %d %02x fix %u zt %u zw %u at %u/%u fst %u spr %u again %u q*w %.4f w %.2f z %.0f xy %.0f %.0f rgba %08x\n",
+                    std::fprintf(stderr, "[remix]   %s %4u tex %4ux%-4u blend %d %02x fix %u zt %u zw %u at %u/%u fst %u spr %u again %u fge %d size %.0f %.0f q*w %.4f w %.2f z %.0f xy %.0f %.0f rgba %08x\n",
                                  inSky(frame, b) ? "sky" : inScene(frame, b) ? "3d" : "2d", b.count / 3u, b.texture ? b.texture->width : 0u, b.texture ? b.texture->height : 0u,
                                  b.state.blend, b.state.alpha & 255u, b.state.alpha >> 8, b.state.depthTest, b.state.depthWrite, b.state.alphaTest,
-                                 b.state.alphaRef, b.state.fst, b.state.sprite, again, v.q * distance, distance, v.z, v.x - b.state.offset[0],
+                                 b.state.alphaRef, b.state.fst, b.state.sprite, again, b.state.fog, frame.vertices[b.first + std::min(5u, b.count - 1u)].x - v.x, frame.vertices[b.first + std::min(5u, b.count - 1u)].y - v.y, v.q * distance, distance, v.z, v.x - b.state.offset[0],
                                  v.y - b.state.offset[1], v.rgba);
                 }
                 m_logged = now;
@@ -1071,14 +1197,15 @@ namespace ps2x::remix
             IDirect3DVertexBuffer9 *m_buffer = nullptr;
             UINT m_bufferSize = 0;
             int m_x = 0, m_y = 0, m_width = 0, m_height = 0;
-            bool m_visible = false, m_lost = false, m_started = false;
+            bool m_visible = false, m_lost = false, m_started = false, m_fogged = false;
+            float m_fogStart = 0.0f, m_fogEnd = 0.0f;
             int m_flat = 0, m_drawn = 0, m_shots = 0, m_unplaced = 0;
             Camera m_camera; // the last that fitted
             uint32_t m_frames = 0;
             float m_mirror = 1.0f, m_eye[3] = {};
             D3DMATRIX m_view{}, m_projection{};
             std::unordered_map<const Pixels *, Entry> m_textures;
-            std::vector<SceneVertex> m_points;
+            std::vector<SceneVertex> m_points, m_fading;
             std::vector<const Batch *> m_flats;
             std::map<CellKey, Cell> m_cells;
             size_t m_lights = 0;
@@ -1199,6 +1326,7 @@ namespace ps2x::remix
         s.noTextureAlpha = ctx.tex0.tcc == 0u;
         s.decal = ctx.tex0.tfx == 1u;
         s.linear = state.linearFilter;
+        s.fog = state.prim.fge;
 
         std::lock_guard<std::mutex> lock(g_mutex);
         if (const uint32_t buffer = static_cast<uint32_t>(ctx.frame.fbp); buffer != g_buffer)
@@ -1214,12 +1342,15 @@ namespace ps2x::remix
         {
             frame.batches.push_back({s, texture, static_cast<uint32_t>(frame.vertices.size()), 0u});
         }
-        const auto add = [&](float x, float y, float z, float u, float v, float q, const GSVertex &colour)
+        const auto add = [&](float x, float y, float z, float s1, float t1, float q, const GSVertex &colour, const GSVertex &v)
         {
-            frame.vertices.push_back({x, y, z, u, v, q,
+            frame.vertices.push_back({x, y, z, s1, t1, q,
                                       static_cast<uint32_t>(colour.r) | static_cast<uint32_t>(colour.g) << 8 |
-                                          static_cast<uint32_t>(colour.b) << 16 | static_cast<uint32_t>(colour.a) << 24});
+                                          static_cast<uint32_t>(colour.b) << 16 | static_cast<uint32_t>(colour.a) << 24,
+                                      s.fog ? static_cast<uint32_t>(v.fog) : 255u});
         };
+        if (s.fog && !s.sprite)
+            frame.fogColour = D3DCOLOR_XRGB(state.fogR, state.fogG, state.fogB);
         const size_t before = frame.vertices.size();
         if (s.sprite)
         {
@@ -1230,9 +1361,9 @@ namespace ps2x::remix
                 {
                     const GSVertex &h = right ? b : a, &v = low ? b : a;
                     if (s.fst)
-                        add(h.x, v.y, static_cast<float>(b.z), static_cast<float>(h.u) / 16.0f, static_cast<float>(v.v) / 16.0f, 1.0f, b);
+                        add(h.x, v.y, static_cast<float>(b.z), static_cast<float>(h.u) / 16.0f, static_cast<float>(v.v) / 16.0f, 1.0f, b, b);
                     else
-                        add(h.x, v.y, static_cast<float>(b.z), h.s / (h.q != 0.0f ? h.q : 1.0f), v.t / (v.q != 0.0f ? v.q : 1.0f), 1.0f, b);
+                        add(h.x, v.y, static_cast<float>(b.z), h.s / (h.q != 0.0f ? h.q : 1.0f), v.t / (v.q != 0.0f ? v.q : 1.0f), 1.0f, b, b);
                 };
                 corner(false, false);
                 corner(true, false);
@@ -1249,7 +1380,7 @@ namespace ps2x::remix
                 const GSVertex &v = vertices[i];
                 const GSVertex &colour = state.prim.iip ? v : vertices[i - i % 3u + 2u];
                 add(v.x, v.y, static_cast<float>(v.z), s.fst ? static_cast<float>(v.u) / 16.0f : v.s,
-                    s.fst ? static_cast<float>(v.v) / 16.0f : v.t, v.q, colour);
+                    s.fst ? static_cast<float>(v.v) / 16.0f : v.t, v.q, colour, v);
             }
         }
         frame.batches.back().count += static_cast<uint32_t>(frame.vertices.size() - before);
@@ -1288,6 +1419,12 @@ namespace ps2x::remix
         return !hidden && g_showing;
     }
 
+    void closing()
+    {
+        if (std::error_code ec; g_thread.joinable() && !testLibrary())
+            fs::remove(startingFile(), ec);
+    }
+
     void stop()
     {
         if (!g_thread.joinable())
@@ -1321,6 +1458,7 @@ namespace ps2x::remix
     void draw(const GSDrawState &, const GSVertex *, uint32_t, const std::shared_ptr<const Pixels> &, bool) {}
     void frameDrawn(uint64_t) {}
     bool present(void *, bool) { return false; }
+    void closing() {}
     void stop() {}
 }
 

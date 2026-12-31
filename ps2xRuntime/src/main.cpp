@@ -3295,6 +3295,7 @@ int main(int argc, char *argv[])
 #endif
         std::cout.flush();
         std::cerr.flush();
+        ps2x::remix::closing();
         std::_Exit(0);
     }
     catch (const std::exception &e)

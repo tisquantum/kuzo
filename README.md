@@ -98,7 +98,7 @@ cmake --build out/build -j
 out/build/ps2xRuntime/ps2EntryRunner
 ```
 
-`python tools/package.py 0.3.0` packs it as a release, with Clang in it. Releases are made by
+`python tools/package.py 0.3.1` packs it as a release, with Clang in it. Releases are made by
 [GitHub Actions](.github/workflows/release.yml) from a tag.
 
 What happens on the first Play: `ps2_recomp` turns the disc's program into C++, Clang compiles that, and

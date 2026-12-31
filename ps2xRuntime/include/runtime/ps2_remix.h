@@ -70,5 +70,7 @@ namespace ps2x::remix
     void frameDrawn(uint64_t frame);
     // Presenting thread: true when the ray traced picture is what shows.
     bool present(void *parentWindow, bool hidden);
+    // The player closed the game: Remix didn't end it, however early this is.
+    void closing();
     void stop();
 }
