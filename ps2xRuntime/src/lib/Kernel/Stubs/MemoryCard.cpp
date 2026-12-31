@@ -83,7 +83,7 @@ namespace ps2_stubs
         };
 
         std::mutex g_mcStateMutex;
-        int32_t g_mcNextFd = 1;
+        int32_t g_mcNextFd = 0; // for the debug panel
         int32_t g_mcLastCmd = 0;
         bool g_mcCommandPending = false;
         int32_t g_mcLastResult = 0;
@@ -410,21 +410,16 @@ namespace ps2_stubs
                 return kMcResultUpLimitHandle;
             }
 
-            for (int attempt = 0; attempt < 0x10000; ++attempt)
+            // The lowest free number, from 0, as on the console. The Mark of Kri
+            // writes its save's icons to descriptor 0 whatever its open returned.
+            for (int32_t fd = 0; fd < static_cast<int32_t>(kMcMaxOpenFiles); ++fd)
             {
-                if (g_mcNextFd <= 0)
+                if (g_mcFiles.find(fd) == g_mcFiles.end())
                 {
-                    g_mcNextFd = 1;
+                    g_mcFiles.emplace(fd, McOpenFile{file, port, hostPath});
+                    g_mcNextFd = fd + 1;
+                    return fd;
                 }
-
-                const int32_t fd = g_mcNextFd++;
-                if (g_mcFiles.find(fd) != g_mcFiles.end())
-                {
-                    continue;
-                }
-
-                g_mcFiles.emplace(fd, McOpenFile{file, port, hostPath});
-                return fd;
             }
 
             return kMcResultUpLimitHandle;
@@ -634,7 +629,7 @@ namespace ps2_stubs
         {
             std::lock_guard<std::mutex> lock(g_mcStateMutex);
             closeMcFilesLocked();
-            g_mcNextFd = 1;
+            g_mcNextFd = 0;
             g_mcLastCmd = 0;
             g_mcLastResult = 0;
             g_mcCommandPending = false;
@@ -718,35 +713,18 @@ namespace ps2_stubs
                     ensureMcRootExists(port);
                     const std::string guestQuery =
                         normalizeGuestMcPathLocked(port, rawPath.empty() ? "." : rawPath);
-                    const bool hasWildcard =
-                        guestQuery.find('*') != std::string::npos || guestQuery.find('?') != std::string::npos;
-
                     const std::filesystem::path queryRel =
                         (guestQuery.size() > 1u) ? std::filesystem::path(guestQuery.substr(1)) : std::filesystem::path{};
 
-                    std::filesystem::path parentRel;
-                    std::string pattern;
-                    if (hasWildcard)
-                    {
-                        parentRel = queryRel.parent_path();
-                        pattern = queryRel.filename().string();
-                    }
-                    else
-                    {
-                        const std::filesystem::path queryHostPath = guestMcPathToHostPath(port, guestQuery);
-                        std::error_code queryEc;
-                        if (std::filesystem::exists(queryHostPath, queryEc) && !queryEc &&
-                            std::filesystem::is_directory(queryHostPath, queryEc))
-                        {
-                            parentRel = queryRel;
-                            pattern = "*";
-                        }
-                        else
-                        {
-                            parentRel = queryRel.parent_path();
-                            pattern = queryRel.filename().string();
-                        }
-                    }
+                    // The last part of the name is matched against the entries of its
+                    // parent, also when it names a directory: "SAVEDIR" gives the one
+                    // entry SAVEDIR, and only "SAVEDIR/*" gives what is in it. Games
+                    // look for their save this way, and make a new one, over the old,
+                    // when the count is not 1.
+                    const bool listsDirectory = rawPath.empty() || rawPath == "." ||
+                                                rawPath.back() == '/' || rawPath.back() == '\\';
+                    const std::filesystem::path parentRel = listsDirectory ? queryRel : queryRel.parent_path();
+                    std::string pattern = listsDirectory ? std::string("*") : queryRel.filename().string();
 
                     if (pattern.empty())
                     {
@@ -921,7 +899,7 @@ namespace ps2_stubs
         {
             std::lock_guard<std::mutex> lock(g_mcStateMutex);
             closeMcFilesLocked();
-            g_mcNextFd = 1;
+            g_mcNextFd = 0;
             g_mcLastCmd = 0;
             g_mcLastResult = 0;
             g_mcCommandPending = false;

@@ -31,6 +31,7 @@ void ps2xSetCsrFieldRead(bool active);              // ps2_memory.cpp
 #include <vector>
 #include <exception>
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -1181,12 +1182,43 @@ namespace
 
         void noBootSequence(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
         {
-            if (!g_skipBoot && !ps2x::settings::get().skipIntro)
+            // For tests only: this also leaves out the memory card check, the
+            // title and its menu, and so every way to load a game.
+            if (!g_skipBoot)
             {
                 g_bootSequence(rdram, ctx, runtime);
                 return;
             }
             ctx->pc = GPR_U32(ctx, 31);
+        }
+
+        // The parts of the boot sequence that "Skip logos and intro movie"
+        // leaves out: GameShell's ShowSCEAScreen, ShowStudioScreen,
+        // ShowLegalScreen and ShowIntroMovie. None returns anything.
+        constexpr std::array<uint32_t, 4> kIntroParts = {0x2d8730u, 0x2d8860u, 0x2d8990u, 0x2dcae0u};
+        std::array<PS2Runtime::RecompiledFunction, kIntroParts.size()> g_introParts{};
+
+        template <size_t Part>
+        void introPart(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+        {
+            if (!ps2x::settings::get().skipIntro)
+            {
+                g_introParts[Part](rdram, ctx, runtime);
+                return;
+            }
+            ctx->pc = GPR_U32(ctx, 31);
+        }
+
+        template <size_t... Part>
+        void hookIntroParts(PS2Runtime &runtime, std::index_sequence<Part...>)
+        {
+            const auto hook = [&runtime](uint32_t address, PS2Runtime::RecompiledFunction &original, PS2Runtime::RecompiledFunction replacement)
+            {
+                original = runtime.lookupFunction(address);
+                if (original)
+                    runtime.registerFunction(address, replacement);
+            };
+            (hook(kIntroParts[Part], g_introParts[Part], introPart<Part>), ...);
         }
 
         constexpr uint32_t kUpdateJoint = 0x2fc258u;
@@ -2843,6 +2875,7 @@ namespace
             g_bootSequence = runtime.lookupFunction(kShowBootSequence);
             if (g_bootSequence)
                 runtime.registerFunction(kShowBootSequence, noBootSequence);
+            hookIntroParts(runtime, std::make_index_sequence<kIntroParts.size()>{});
             g_preLevelMovie = runtime.lookupFunction(kGetPreLevelMovie);
             if (g_preLevelMovie)
                 runtime.registerFunction(kGetPreLevelMovie, noPreLevelMovie);

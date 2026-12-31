@@ -502,7 +502,7 @@ void register_ps2_runtime_io_tests()
             t.Equals(getRegS32(&test.ctx, 2), 0, "sceMcOpen should dispatch successfully");
 
             const int32_t fd = syncMc(test.rdram, &cmd);
-            t.IsTrue(fd > 0, "sceMcOpen should produce a positive descriptor in sceMcSync");
+            t.Equals(fd, 0, "the first file sceMcOpen opens should get descriptor 0, as on the console");
             t.Equals(cmd, 0x02, "sceMcSync should report OPEN as the last command");
 
             clearContext(test.ctx);
@@ -583,6 +583,36 @@ void register_ps2_runtime_io_tests()
                      "sceMcGetDir should report the host file size");
             t.IsTrue((entries[2].attrFile & 0x0080u) != 0u,
                      "sceMcGetDir file entries should carry the closed-file attribute");
+        });
+
+        tc.Run("sceMcGetDir with a directory's name reports that one directory", [](TestCase &t)
+        {
+            TestContext test;
+
+            std::filesystem::create_directories(test.paths.mcRoot / "SAVEDATA");
+            std::ofstream(test.paths.mcRoot / "SAVEDATA" / "SAVE0", std::ios::binary) << "abc";
+            std::ofstream(test.paths.mcRoot / "SAVEDATA" / "SAVE1", std::ios::binary) << "abc";
+
+            const uint32_t nameAddr = GUEST_STRING_AREA_START + 0x700;
+            const auto count = [&](const char *name)
+            {
+                writeGuestString(test.rdram.data(), nameAddr, name);
+                clearContext(test.ctx);
+                setRegU32(test.ctx, 6, nameAddr);
+                setRegU32(test.ctx, 8, 32u);
+                setRegU32(test.ctx, 9, GUEST_MC_TABLE_ADDR);
+                ps2_stubs::sceMcGetDir(test.rdram.data(), &test.ctx, nullptr);
+                return syncMc(test.rdram);
+            };
+
+            // The Mark of Kri asks for its save this way, and creates an empty one when the answer isn't 1.
+            t.Equals(count("SAVEDATA"), 1, "a directory's name should match only that directory");
+            const auto *entries = reinterpret_cast<const SceMcTblGetDir *>(test.rdram.data() + GUEST_MC_TABLE_ADDR);
+            t.Equals(std::string(entries[0].entryName), std::string("SAVEDATA"), "the entry should be the directory");
+            t.IsTrue((entries[0].attrFile & 0x0020u) != 0u, "the entry should be marked as a directory");
+            t.Equals(count("/SAVEDATA"), 1, "an absolute name should give the same answer");
+            t.Equals(count("NOTHERE"), 0, "a missing directory should give no entries");
+            t.Equals(count("SAVEDATA/*"), 4, "a wildcard should give '.', '..' and both files");
         });
 
         tc.Run("sceMcGetInfo reports formatted and unformatted states", [](TestCase &t)
