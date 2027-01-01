@@ -125,17 +125,89 @@
       "defaults": { "show_perf": "0" }
     },
     {
-      "id": "stick", "label": "Right stick", "group": "Controls",
-      "help": "Turn the camera like a modern game (hold L3 to target), or sweep the targeter like the original.",
+      "id": "left_stick", "label": "Left stick", "group": "Controls",
+      "help": "Any stick, the mouse or a touchpad can take any of these jobs.",
       "choices": [
-        { "label": "Targeter (original)", "set": { "modern_camera": "0" } },
-        { "label": "Camera (modern)", "set": { "modern_camera": "1" } }
+        { "label": "Nothing", "set": { "left_stick": "nothing" } },
+        { "label": "Moves Rau", "set": { "left_stick": "move" } },
+        { "label": "Turns the camera", "set": { "left_stick": "camera" } },
+        { "label": "Sweeps the targeter", "set": { "left_stick": "targeter" } },
+        { "label": "Camera, or targeter with the modifier", "set": { "left_stick": "both" } }
       ],
-      "defaults": { "modern_camera": "0" }
+      "defaults": { "left_stick": "move" }
+    },
+    {
+      "id": "stick", "label": "Right stick", "group": "Controls",
+      "help": "The original sweeps the targeter. Modern games turn the camera; then hold the modifier (L3) to target.",
+      "choices": [
+        { "label": "Nothing", "set": { "right_stick": "nothing" } },
+        { "label": "Moves Rau", "set": { "right_stick": "move" } },
+        { "label": "Turns the camera", "set": { "right_stick": "camera" } },
+        { "label": "Sweeps the targeter", "set": { "right_stick": "targeter" } },
+        { "label": "Camera, or targeter with the modifier", "set": { "right_stick": "both" } }
+      ],
+      "defaults": { "right_stick": "targeter" }
+    },
+    {
+      "id": "mouse", "label": "Mouse", "group": "Controls",
+      "help": "Steam Deck: set a trackpad to Mouse in Steam, and it does this. Mouse buttons need a job here too.",
+      "choices": [
+        { "label": "Nothing", "set": { "mouse_use": "nothing" } },
+        { "label": "Turns the camera", "set": { "mouse_use": "camera" } },
+        { "label": "Sweeps the targeter", "set": { "mouse_use": "targeter" } },
+        { "label": "Camera, or targeter with the modifier", "set": { "mouse_use": "both" } }
+      ],
+      "defaults": { "mouse_use": "nothing" }
+    },
+    {
+      "id": "touchpad", "label": "DualSense touchpad", "group": "Controls",
+      "help": "On Windows. On a Steam Deck, set the trackpad to Mouse or a stick in Steam and pick the job there.",
+      "choices": [
+        { "label": "Nothing", "set": { "touchpad_use": "nothing" } },
+        { "label": "Moves Rau", "set": { "touchpad_use": "move" } },
+        { "label": "Turns the camera", "set": { "touchpad_use": "camera" } },
+        { "label": "Sweeps the targeter", "set": { "touchpad_use": "targeter" } },
+        { "label": "Camera, or targeter with the modifier", "set": { "touchpad_use": "both" } }
+      ],
+      "defaults": { "touchpad_use": "targeter" }
+    },
+    {
+      "id": "target_toggle", "label": "Targeter modifier", "group": "Controls",
+      "help": "For what turns the camera and also sweeps the targeter.",
+      "choices": [
+        { "label": "Hold", "set": { "target_toggle": "0" } },
+        { "label": "Press to switch on and off", "set": { "target_toggle": "1" } }
+      ],
+      "defaults": { "target_toggle": "0" }
+    },
+    {
+      "id": "camera_speed", "label": "Camera speed", "group": "Controls",
+      "help": "When a stick turns the camera.",
+      "slider": { "key": "camera_speed", "min": 0.25, "max": 3, "step": 0.05, "format": "%g" },
+      "defaults": { "camera_speed": "1" }
+    },
+    {
+      "id": "mouse_speed", "label": "Mouse speed", "group": "Controls",
+      "help": "For the camera and the targeter.",
+      "slider": { "key": "mouse_speed", "min": 0.1, "max": 5, "step": 0.1, "format": "%g" },
+      "defaults": { "mouse_speed": "1" }
+    },
+    {
+      "id": "dead_zone", "label": "Stick dead zone", "group": "Controls",
+      "help": "Raise it when things move by themselves.",
+      "slider": { "key": "dead_zone", "min": 0, "max": 0.5, "step": 0.01, "format": "%g" },
+      "defaults": { "dead_zone": "0.1" }
+    },
+    {
+      "id": "invert_x", "label": "Invert camera left and right", "group": "Controls",
+      "choices": [
+        { "label": "Off", "set": { "invert_x": "0" } },
+        { "label": "On", "set": { "invert_x": "1" } }
+      ],
+      "defaults": { "invert_x": "0" }
     },
     {
       "id": "invert_y", "label": "Invert camera up and down", "group": "Controls",
-      "when": { "modern_camera": "1" },
       "choices": [
         { "label": "Off", "set": { "invert_y": "0" } },
         { "label": "On", "set": { "invert_y": "1" } }
@@ -157,6 +229,172 @@
       "id": "rumble", "label": "Rumble", "group": "Controls",
       "slider": { "key": "rumble", "min": 0, "max": 1, "step": 0.1, "format": "%g" },
       "defaults": { "rumble": "1" }
+    },
+    {
+      "id": "pad", "label": "Controller buttons", "group": "Controller buttons",
+      "help": "For directions of a stick, use Kuzo's own settings (F2).",
+      "bindings": {
+        "separator": "|", "max": 1,
+        "actions": [
+          { "label": "D-pad up", "key": "pad.up", "pad": true },
+          { "label": "D-pad down", "key": "pad.down", "pad": true },
+          { "label": "D-pad left", "key": "pad.left", "pad": true },
+          { "label": "D-pad right", "key": "pad.right", "pad": true },
+          { "label": "Cross", "key": "pad.cross", "pad": true },
+          { "label": "Circle", "key": "pad.circle", "pad": true },
+          { "label": "Square", "key": "pad.square", "pad": true },
+          { "label": "Triangle", "key": "pad.triangle", "pad": true },
+          { "label": "L1 (look)", "key": "pad.l1", "pad": true },
+          { "label": "R1 (block)", "key": "pad.r1", "pad": true },
+          { "label": "L2 (spirit)", "key": "pad.l2", "pad": true },
+          { "label": "R2 (weapon)", "key": "pad.r2", "pad": true },
+          { "label": "L3", "key": "pad.l3", "pad": true },
+          { "label": "R3 (clear targets)", "key": "pad.r3", "pad": true },
+          { "label": "Start", "key": "pad.start", "pad": true },
+          { "label": "Select", "key": "pad.select", "pad": true },
+          { "label": "Move forward", "key": "pad.move_up", "pad": true },
+          { "label": "Move back", "key": "pad.move_down", "pad": true },
+          { "label": "Move left", "key": "pad.move_left", "pad": true },
+          { "label": "Move right", "key": "pad.move_right", "pad": true },
+          { "label": "Right stick up", "key": "pad.look_up", "pad": true },
+          { "label": "Right stick down", "key": "pad.look_down", "pad": true },
+          { "label": "Right stick left", "key": "pad.look_left", "pad": true },
+          { "label": "Right stick right", "key": "pad.look_right", "pad": true },
+          { "label": "Aim targeter (modifier)", "key": "pad.target_hold", "pad": true },
+          { "label": "Sweep targeter left", "key": "pad.sweep_left", "pad": true },
+          { "label": "Sweep targeter right", "key": "pad.sweep_right", "pad": true },
+          { "label": "Recentre camera", "key": "pad.recenter", "pad": true },
+          { "label": "Camera up", "key": "pad.camera_up", "pad": true },
+          { "label": "Camera down", "key": "pad.camera_down", "pad": true },
+          { "label": "Camera left", "key": "pad.camera_left", "pad": true },
+          { "label": "Camera right", "key": "pad.camera_right", "pad": true },
+          { "label": "Targeter away", "key": "pad.aim_up", "pad": true },
+          { "label": "Targeter towards you", "key": "pad.aim_down", "pad": true },
+          { "label": "Targeter left", "key": "pad.aim_left", "pad": true },
+          { "label": "Targeter right", "key": "pad.aim_right", "pad": true }
+        ]
+      },
+      "defaults": {
+        "pad.up": "D-Pad Up",
+        "pad.down": "D-Pad Down",
+        "pad.left": "D-Pad Left",
+        "pad.right": "D-Pad Right",
+        "pad.cross": "A",
+        "pad.circle": "B",
+        "pad.square": "X",
+        "pad.triangle": "Y",
+        "pad.l1": "LB",
+        "pad.r1": "RB",
+        "pad.l2": "LT",
+        "pad.r2": "RT",
+        "pad.l3": "",
+        "pad.r3": "RS",
+        "pad.start": "Start",
+        "pad.select": "Back",
+        "pad.move_up": "",
+        "pad.move_down": "",
+        "pad.move_left": "",
+        "pad.move_right": "",
+        "pad.look_up": "",
+        "pad.look_down": "",
+        "pad.look_left": "",
+        "pad.look_right": "",
+        "pad.target_hold": "LS",
+        "pad.sweep_left": "",
+        "pad.sweep_right": "",
+        "pad.recenter": "",
+        "pad.camera_up": "",
+        "pad.camera_down": "",
+        "pad.camera_left": "",
+        "pad.camera_right": "",
+        "pad.aim_up": "",
+        "pad.aim_down": "",
+        "pad.aim_left": "",
+        "pad.aim_right": ""
+      }
+    },
+    {
+      "id": "keys", "label": "Keyboard and mouse", "group": "Keyboard and mouse",
+      "help": "Shift, Ctrl and Alt are the left ones. Mouse buttons and the wheel work when the mouse has a job above.",
+      "bindings": {
+        "separator": "|", "max": 2,
+        "actions": [
+          { "label": "D-pad up", "key": "key.up" },
+          { "label": "D-pad down", "key": "key.down" },
+          { "label": "D-pad left", "key": "key.left" },
+          { "label": "D-pad right", "key": "key.right" },
+          { "label": "Cross", "key": "key.cross" },
+          { "label": "Circle", "key": "key.circle" },
+          { "label": "Square", "key": "key.square" },
+          { "label": "Triangle", "key": "key.triangle" },
+          { "label": "L1 (look)", "key": "key.l1" },
+          { "label": "R1 (block)", "key": "key.r1" },
+          { "label": "L2 (spirit)", "key": "key.l2" },
+          { "label": "R2 (weapon)", "key": "key.r2" },
+          { "label": "L3", "key": "key.l3" },
+          { "label": "R3 (clear targets)", "key": "key.r3" },
+          { "label": "Start", "key": "key.start" },
+          { "label": "Select", "key": "key.select" },
+          { "label": "Move forward", "key": "key.move_up" },
+          { "label": "Move back", "key": "key.move_down" },
+          { "label": "Move left", "key": "key.move_left" },
+          { "label": "Move right", "key": "key.move_right" },
+          { "label": "Right stick up", "key": "key.look_up" },
+          { "label": "Right stick down", "key": "key.look_down" },
+          { "label": "Right stick left", "key": "key.look_left" },
+          { "label": "Right stick right", "key": "key.look_right" },
+          { "label": "Aim targeter (modifier)", "key": "key.target_hold" },
+          { "label": "Sweep targeter left", "key": "key.sweep_left" },
+          { "label": "Sweep targeter right", "key": "key.sweep_right" },
+          { "label": "Recentre camera", "key": "key.recenter" },
+          { "label": "Camera up", "key": "key.camera_up" },
+          { "label": "Camera down", "key": "key.camera_down" },
+          { "label": "Camera left", "key": "key.camera_left" },
+          { "label": "Camera right", "key": "key.camera_right" },
+          { "label": "Targeter away", "key": "key.aim_up" },
+          { "label": "Targeter towards you", "key": "key.aim_down" },
+          { "label": "Targeter left", "key": "key.aim_left" },
+          { "label": "Targeter right", "key": "key.aim_right" }
+        ]
+      },
+      "defaults": {
+        "key.up": "Up",
+        "key.down": "Down",
+        "key.left": "Left",
+        "key.right": "Right",
+        "key.cross": "Space|X",
+        "key.circle": "C|Mouse Right",
+        "key.square": "Z|Mouse Left",
+        "key.triangle": "V|F",
+        "key.l1": "Q",
+        "key.r1": "E",
+        "key.l2": "Shift",
+        "key.r2": "Right Shift|R",
+        "key.l3": "",
+        "key.r3": "G",
+        "key.start": "Return|Escape",
+        "key.select": "Tab",
+        "key.move_up": "W",
+        "key.move_down": "S",
+        "key.move_left": "A",
+        "key.move_right": "D",
+        "key.look_up": "I",
+        "key.look_down": "K",
+        "key.look_left": "J",
+        "key.look_right": "L",
+        "key.target_hold": "Ctrl|Mouse Middle",
+        "key.sweep_left": "1",
+        "key.sweep_right": "3",
+        "key.recenter": "B",
+        "key.camera_up": "",
+        "key.camera_down": "",
+        "key.camera_left": "",
+        "key.camera_right": "",
+        "key.aim_up": "",
+        "key.aim_down": "",
+        "key.aim_left": "",
+        "key.aim_right": ""
+      }
     },
     {
       "id": "volume", "label": "Volume", "group": "Game",

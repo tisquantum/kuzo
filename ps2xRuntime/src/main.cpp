@@ -578,7 +578,7 @@ namespace
             const uint32_t player = guestWord(rdram, gp - 0x2F4Cu);
             const uint32_t object = player ? guestWord(rdram, player + 0x10u) : 0u;
             const uint32_t node = object ? guestWord(rdram, object + 0xA50u) : 0u;
-            if (!controls.modernCamera || !node || (mode != 7u && mode != 11u))
+            if (!controls.usesCamera() || !node || (mode != 7u && mode != 11u))
             {
                 g_orbit.active = false;
                 return false;

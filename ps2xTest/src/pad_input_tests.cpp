@@ -2,6 +2,9 @@
 #include "ps2_stubs.h"
 #include "ps2_syscalls.h"
 #include "Stubs/Pad.h"
+#include "ps2_host_backend.h"
+#include "runtime/ps2_input.h"
+#include "runtime/ps2_settings.h"
 
 #include <vector>
 #include <cstdint>
@@ -66,6 +69,88 @@ namespace
 
 void register_pad_input_tests()
 {
+    MiniTest::Case("Controls", [](TestCase &tc)
+                   {
+        using namespace ps2x::settings;
+        auto same = [](const Controls &a, const Controls &b)
+        {
+            for (int i = 0; i < kActionCount; ++i)
+            {
+                if (a.bind[i].pad != b.bind[i].pad || a.bind[i].key[0] != b.bind[i].key[0] || a.bind[i].key[1] != b.bind[i].key[1])
+                    return false;
+            }
+            return a.leftStick == b.leftStick && a.rightStick == b.rightStick && a.mouse == b.mouse && a.touchpad == b.touchpad;
+        };
+        tc.Run("every binding survives the settings file", [same](TestCase &t)
+               {
+            t.IsTrue(same(readControls(writeControls(defaultControls())), defaultControls()), "the defaults");
+            t.IsTrue(same(readControls(""), defaultControls()), "an empty file has the defaults");
+            auto pad = [&](int code)
+            {
+                Controls c = defaultControls();
+                c.bind[kCross].pad = code;
+                return same(readControls(writeControls(c)), c);
+            };
+            auto key = [&](int code)
+            {
+                Controls c = defaultControls();
+                c.bind[kAimLeft].key[0] = code;
+                return same(readControls(writeControls(c)), c);
+            };
+            for (int code = 0; code <= GAMEPAD_BUTTON_RIGHT_THUMB; ++code)
+                t.IsTrue(pad(code), "button " + std::to_string(code));
+            for (int code = kPadAxis; code < kPadAxisEnd; ++code)
+                t.IsTrue(pad(code), "stick direction " + std::to_string(code));
+            for (int code = 0; code <= KEY_KB_MENU; ++code)
+                t.IsTrue(key(code), "key " + std::to_string(code));
+            for (const int code : {kMouseButton, kMouseButton + 1, kMouseButton + 2, kMouseButton + 3, kMouseButton + 4, kWheelUp, kWheelDown})
+                t.IsTrue(key(code), "mouse " + std::to_string(code));
+            Controls c = defaultControls();
+            c.leftStick = Use::Camera;
+            c.rightStick = Use::Both;
+            c.mouse = Use::Targeter;
+            c.touchpad = Use::Nothing;
+            t.IsTrue(same(readControls(writeControls(c)), c), "what each stick does"); });
+        tc.Run("names as RecompLauncher writes them", [](TestCase &t)
+               {
+            const Controls c = readControls("pad.cross=Square\r\npad.circle=\npad.l1=D-Pad Up\nkey.cross=X|Mouse 4\nkey.circle=Wheel Up\nkey.l1=\nmouse_use=targeter\n");
+            t.Equals(c.bind[kCross].pad, static_cast<int>(GAMEPAD_BUTTON_RIGHT_FACE_LEFT), "PlayStation name");
+            t.Equals(c.bind[kCross].key[0], static_cast<int>(KEY_X), "X the key");
+            t.Equals(c.bind[kCross].key[1], kMouseButton + static_cast<int>(MOUSE_BUTTON_SIDE), "second key");
+            t.Equals(c.bind[kCircle].pad, 0, "cleared button");
+            t.Equals(c.bind[kCircle].key[0], kWheelUp, "wheel");
+            t.Equals(c.bind[kL1].pad, static_cast<int>(GAMEPAD_BUTTON_LEFT_FACE_UP), "D-pad");
+            t.Equals(c.bind[kL1].key[0], 0, "cleared key");
+            t.IsTrue(c.mouse == Use::Targeter, "mouse"); });
+        tc.Run("settings of 0.3.2 are carried over", [](TestCase &t)
+               {
+            const Controls c = readControls("modern_camera=1\nmouse=1\ntouchpad=0\nbind.cross=8,75,1001\nbind.circle=6,67,0\npad.circle=Y\n");
+            t.IsTrue(c.rightStick == Use::Both && c.mouse == Use::Both && c.touchpad == Use::Nothing, "what each stick does");
+            t.Equals(c.bind[kCross].pad, 8, "button");
+            t.Equals(c.bind[kCross].key[0], 75, "key");
+            t.Equals(c.bind[kCross].key[1], 1001, "mouse button");
+            t.Equals(c.bind[kCircle].pad, static_cast<int>(GAMEPAD_BUTTON_RIGHT_FACE_UP), "a new line counts more");
+            t.Equals(c.bind[kCircle].key[0], 67, "its old key stays");
+            const Controls original = readControls("modern_camera=0\nmouse=1\n");
+            t.IsTrue(original.rightStick == Use::Targeter && original.mouse == Use::Targeter && !original.usesCamera(), "the original layout"); });
+        tc.Run("sticks go where the settings say", [](TestCase &t)
+               {
+            using ps2x::input::route;
+            const ps2x::input::Stick left{0.5f, 0.0f}, right{0.0f, 1.0f}, touch{-0.25f, 0.0f};
+            Controls c = defaultControls();
+            auto r = route(c, left, right, {}, false);
+            t.IsTrue(r.move.x == 0.5f && r.targeter.y == 1.0f && r.camera.length() == 0.0f, "original");
+            c.rightStick = Use::Both;
+            r = route(c, left, right, touch, false);
+            t.IsTrue(r.camera.y == 1.0f && r.targeter.x == -0.25f, "camera and touchpad at once");
+            r = route(c, left, right, touch, true);
+            t.IsTrue(r.camera.length() == 0.0f && r.targeter.y == 1.0f, "the modifier sends it to the targeter");
+            c.leftStick = Use::Targeter;
+            c.rightStick = Use::Move;
+            c.touchpad = Use::Camera;
+            r = route(c, left, right, touch, false);
+            t.IsTrue(r.targeter.x == 0.5f && r.move.y == 1.0f && r.camera.x == -0.25f, "swapped"); }); });
+
     MiniTest::Case("PadInput", [](TestCase &tc)
                    {
         tc.Run("scePadRead uses override state", [](TestCase &t)

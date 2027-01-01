@@ -3239,6 +3239,7 @@ void PS2Runtime::run()
         if (GsGpuTakePresented() && !overlay)
         {
             PollInputEvents();
+            ps2x::input::addWheel(GetMouseWheelMove());
             if (IsKeyPressed(KEY_F2) || menuButtons())
                 GsGpuSetOverlay(true);
             if (IsKeyPressed(KEY_F3))
@@ -3324,7 +3325,9 @@ void PS2Runtime::run()
             TakeScreenshot("ps2x_overlay.png");
             GsGpuSetOverlay(false);
         }
-        EndDrawing();
+        EndDrawing(); // polls input too
+        if (!overlay)
+            ps2x::input::addWheel(GetMouseWheelMove());
         if (overlay && (IsKeyPressed(KEY_F2) || menuButtons()))
             GsGpuSetOverlay(false);
 

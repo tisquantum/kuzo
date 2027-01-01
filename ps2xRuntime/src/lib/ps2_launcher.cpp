@@ -346,12 +346,13 @@ bool ps2x::launch::showWindow(Game &game, bool playNow)
             ImGui::BeginChild("tabs", ImVec2(0, bottom - ImGui::GetCursorPosY() - back - 10.0f * scale));
             ImGui::PushTextWrapPos(0.0f);
             ImGui::PushItemWidth(250.0f * scale);
-            PS2OptionsMenu::drawTabs();
+            PS2OptionsMenu::drawTabs(ImGui::GetContentRegionAvail().x);
             ImGui::PopItemWidth();
             ImGui::PopTextWrapPos();
             ImGui::EndChild();
             if (ImGui::Button("Back", ImVec2(120.0f * scale, back)))
             {
+                PS2OptionsMenu::cancelCapture();
                 settings = false;
                 focusPlay = true;
             }

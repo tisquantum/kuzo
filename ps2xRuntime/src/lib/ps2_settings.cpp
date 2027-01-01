@@ -4,11 +4,14 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <mutex>
+#include <sstream>
 #include <string>
+#include <iterator>
 
 namespace ps2x::settings
 {
@@ -37,12 +40,131 @@ namespace ps2x::settings
             {"look_up", "Right stick up"}, {"look_down", "Right stick down"},
             {"look_left", "Right stick left"}, {"look_right", "Right stick right"},
             {"target_hold", "Aim targeter (modifier)"}, {"sweep_left", "Sweep targeter left"},
-            {"sweep_right", "Sweep targeter right"}, {"recenter", "Recentre camera"}};
+            {"sweep_right", "Sweep targeter right"}, {"recenter", "Recentre camera"},
+            {"camera_up", "Camera up"}, {"camera_down", "Camera down"},
+            {"camera_left", "Camera left"}, {"camera_right", "Camera right"},
+            {"aim_up", "Targeter away"}, {"aim_down", "Targeter towards you"},
+            {"aim_left", "Targeter left"}, {"aim_right", "Targeter right"}};
+
+        constexpr const char *kUses[] = {"nothing", "move", "camera", "targeter", "both"};
+        static_assert(std::size(kUses) == static_cast<size_t>(Use::Count));
+
+        struct Name
+        {
+            int code;
+            const char *name;
+        };
+        // RecompLauncher's names. The first of a code is the one written.
+        constexpr Name kPadNames[] = {
+            {GAMEPAD_BUTTON_RIGHT_FACE_DOWN, "A"}, {GAMEPAD_BUTTON_RIGHT_FACE_DOWN, "Cross"},
+            {GAMEPAD_BUTTON_RIGHT_FACE_RIGHT, "B"}, {GAMEPAD_BUTTON_RIGHT_FACE_RIGHT, "Circle"},
+            {GAMEPAD_BUTTON_RIGHT_FACE_LEFT, "X"}, {GAMEPAD_BUTTON_RIGHT_FACE_LEFT, "Square"},
+            {GAMEPAD_BUTTON_RIGHT_FACE_UP, "Y"}, {GAMEPAD_BUTTON_RIGHT_FACE_UP, "Triangle"},
+            {GAMEPAD_BUTTON_LEFT_TRIGGER_1, "LB"}, {GAMEPAD_BUTTON_LEFT_TRIGGER_1, "L1"},
+            {GAMEPAD_BUTTON_RIGHT_TRIGGER_1, "RB"}, {GAMEPAD_BUTTON_RIGHT_TRIGGER_1, "R1"},
+            {GAMEPAD_BUTTON_LEFT_TRIGGER_2, "LT"}, {GAMEPAD_BUTTON_LEFT_TRIGGER_2, "L2"},
+            {GAMEPAD_BUTTON_RIGHT_TRIGGER_2, "RT"}, {GAMEPAD_BUTTON_RIGHT_TRIGGER_2, "R2"},
+            {GAMEPAD_BUTTON_LEFT_THUMB, "LS"}, {GAMEPAD_BUTTON_LEFT_THUMB, "L3"},
+            {GAMEPAD_BUTTON_RIGHT_THUMB, "RS"}, {GAMEPAD_BUTTON_RIGHT_THUMB, "R3"},
+            {GAMEPAD_BUTTON_MIDDLE_LEFT, "Back"}, {GAMEPAD_BUTTON_MIDDLE_LEFT, "Share"},
+            {GAMEPAD_BUTTON_MIDDLE_RIGHT, "Start"}, {GAMEPAD_BUTTON_MIDDLE_RIGHT, "Options"},
+            {GAMEPAD_BUTTON_MIDDLE, "Guide"},
+            {GAMEPAD_BUTTON_LEFT_FACE_UP, "D-Pad Up"}, {GAMEPAD_BUTTON_LEFT_FACE_DOWN, "D-Pad Down"},
+            {GAMEPAD_BUTTON_LEFT_FACE_LEFT, "D-Pad Left"}, {GAMEPAD_BUTTON_LEFT_FACE_RIGHT, "D-Pad Right"},
+            {kPadAxis + 2 * GAMEPAD_AXIS_LEFT_X, "Left Stick Left"}, {kPadAxis + 2 * GAMEPAD_AXIS_LEFT_X + 1, "Left Stick Right"},
+            {kPadAxis + 2 * GAMEPAD_AXIS_LEFT_Y, "Left Stick Up"}, {kPadAxis + 2 * GAMEPAD_AXIS_LEFT_Y + 1, "Left Stick Down"},
+            {kPadAxis + 2 * GAMEPAD_AXIS_RIGHT_X, "Right Stick Left"}, {kPadAxis + 2 * GAMEPAD_AXIS_RIGHT_X + 1, "Right Stick Right"},
+            {kPadAxis + 2 * GAMEPAD_AXIS_RIGHT_Y, "Right Stick Up"}, {kPadAxis + 2 * GAMEPAD_AXIS_RIGHT_Y + 1, "Right Stick Down"}};
+        constexpr Name kKeyNames[] = {
+            {KEY_SPACE, "Space"}, {KEY_ENTER, "Return"}, {KEY_ENTER, "Enter"}, {KEY_ESCAPE, "Escape"}, {KEY_TAB, "Tab"},
+            {KEY_BACKSPACE, "Backspace"}, {KEY_LEFT_SHIFT, "Shift"}, {KEY_LEFT_CONTROL, "Ctrl"}, {KEY_LEFT_ALT, "Alt"},
+            {KEY_RIGHT_SHIFT, "Right Shift"}, {KEY_RIGHT_CONTROL, "Right Ctrl"}, {KEY_RIGHT_ALT, "Right Alt"},
+            {KEY_UP, "Up"}, {KEY_DOWN, "Down"}, {KEY_LEFT, "Left"}, {KEY_RIGHT, "Right"},
+            {KEY_PAGE_UP, "Page Up"}, {KEY_PAGE_DOWN, "Page Down"}, {KEY_CAPS_LOCK, "Caps Lock"},
+            {KEY_INSERT, "Insert"}, {KEY_DELETE, "Delete"}, {KEY_HOME, "Home"}, {KEY_END, "End"},
+            {KEY_COMMA, "Comma"}, {KEY_PERIOD, "Period"}, {KEY_SLASH, "Slash"}, {KEY_SEMICOLON, "Semicolon"},
+            {KEY_APOSTROPHE, "Quote"}, {KEY_LEFT_BRACKET, "BracketLeft"}, {KEY_RIGHT_BRACKET, "BracketRight"},
+            {KEY_BACKSLASH, "Backslash"}, {KEY_MINUS, "Minus"}, {KEY_EQUAL, "Equal"}, {KEY_GRAVE, "Backquote"},
+            {KEY_KP_ENTER, "NumpadEnter"}, {KEY_KP_ADD, "NumpadAdd"}, {KEY_KP_SUBTRACT, "NumpadSubtract"},
+            {KEY_KP_MULTIPLY, "NumpadMultiply"}, {KEY_KP_DIVIDE, "NumpadDivide"}, {KEY_KP_DECIMAL, "NumpadDecimal"},
+            {kMouseButton + MOUSE_BUTTON_LEFT, "Mouse Left"}, {kMouseButton + MOUSE_BUTTON_RIGHT, "Mouse Right"},
+            {kMouseButton + MOUSE_BUTTON_MIDDLE, "Mouse Middle"}, {kMouseButton + MOUSE_BUTTON_SIDE, "Mouse 4"},
+            {kMouseButton + MOUSE_BUTTON_EXTRA, "Mouse 5"}, {kWheelUp, "Wheel Up"}, {kWheelDown, "Wheel Down"}};
+
+        bool sameName(const std::string &a, const char *b)
+        {
+            size_t i = 0;
+            for (; i < a.size() && b[i]; ++i)
+            {
+                if (std::tolower(static_cast<unsigned char>(a[i])) != std::tolower(static_cast<unsigned char>(b[i])))
+                    return false;
+            }
+            return i == a.size() && !b[i];
+        }
+
+        std::string padName(int code)
+        {
+            for (const Name &entry : kPadNames)
+            {
+                if (entry.code == code)
+                    return entry.name;
+            }
+            return {};
+        }
+
+        int padCode(const std::string &name)
+        {
+            for (const Name &entry : kPadNames)
+            {
+                if (sameName(name, entry.name))
+                    return entry.code;
+            }
+            return 0;
+        }
+
+        std::string keyName(int code)
+        {
+            for (const Name &entry : kKeyNames)
+            {
+                if (entry.code == code)
+                    return entry.name;
+            }
+            if ((code >= KEY_A && code <= KEY_Z) || (code >= KEY_ZERO && code <= KEY_NINE))
+                return std::string(1, static_cast<char>(code));
+            if (code >= KEY_KP_0 && code <= KEY_KP_9)
+                return "Numpad " + std::to_string(code - KEY_KP_0);
+            return code > 0 ? "Key " + std::to_string(code) : "";
+        }
+
+        int keyCode(const std::string &name)
+        {
+            for (const Name &entry : kKeyNames)
+            {
+                if (sameName(name, entry.name))
+                    return entry.code;
+            }
+            int number = 0;
+            if (name.size() == 1 && std::isalnum(static_cast<unsigned char>(name[0])))
+                return std::toupper(static_cast<unsigned char>(name[0]));
+            if (std::sscanf(name.c_str(), "Numpad %d", &number) == 1 && number >= 0 && number <= 9)
+                return KEY_KP_0 + number;
+            if (std::sscanf(name.c_str(), "Key %d", &number) == 1 && number > 0 && number < kMouseButton)
+                return number;
+            return 0;
+        }
+
+        // A binding in files up to 0.3.2: numbers.
+        bool oldBinding(const std::string &value, Binding &bind)
+        {
+            return std::sscanf(value.c_str(), "%d,%d,%d", &bind.pad, &bind.key[0], &bind.key[1]) == 3;
+        }
 
         Controls sanitize(Controls c)
         {
             auto limit = [](float &value, float low, float high, float fallback)
             { value = value >= low && value <= high ? value : (value < low ? low : (value > high ? high : fallback)); };
+            if (c.mouse == Use::Move)
+                c.mouse = Use::Nothing;
             limit(c.deadZone, 0.0f, 0.5f, 0.10f);
             limit(c.cameraSpeed, 0.25f, 3.0f, 1.0f);
             limit(c.cameraDistance, 0.7f, 1.6f, 1.0f);
@@ -73,25 +195,7 @@ namespace ps2x::settings
             out << "pause_in_menu=" << (values.pauseInMenu ? 1 : 0) << "\n";
             out << "check_updates=" << (values.checkUpdates ? 1 : 0) << "\n";
             out << "volume=" << values.volume << "\n";
-            out << "dead_zone=" << c.deadZone << "\n";
-            out << "modern_camera=" << (c.modernCamera ? 1 : 0) << "\n";
-            out << "target_toggle=" << (c.targetToggle ? 1 : 0) << "\n";
-            out << "camera_speed=" << c.cameraSpeed << "\n";
-            out << "invert_x=" << (c.invertX ? 1 : 0) << "\n";
-            out << "invert_y=" << (c.invertY ? 1 : 0) << "\n";
-            out << "camera_distance=" << c.cameraDistance << "\n";
-            out << "recenter_seconds=" << c.recenterSeconds << "\n";
-            out << "sweep_speed=" << c.sweepSpeed << "\n";
-            out << "mouse=" << (c.mouse ? 1 : 0) << "\n";
-            out << "mouse_speed=" << c.mouseSpeed << "\n";
-            out << "rumble=" << c.rumble << "\n";
-            out << "haptics=" << (c.haptics ? 1 : 0) << "\n";
-            out << "adaptive_triggers=" << (c.triggers ? 1 : 0) << "\n";
-            out << "prompts=" << c.prompts << "\n";
-            out << "touchpad=" << (c.touchpad ? 1 : 0) << "\n";
-            // pad button, key, second key (raylib numbers, 1000+ = mouse button)
-            for (int i = 0; i < kActionCount; ++i)
-                out << "bind." << kActions[i].id << "=" << c.bind[i].pad << "," << c.bind[i].key[0] << "," << c.bind[i].key[1] << "\n";
+            out << writeControls(c);
         }
 
         struct Stored
@@ -106,8 +210,11 @@ namespace ps2x::settings
             Controls c = defaultControls();
             if (std::ifstream in(kFile); in)
             {
+                std::stringstream text;
+                text << in.rdbuf();
+                c = readControls(text.str());
                 std::string line;
-                while (std::getline(in, line))
+                while (std::getline(text, line))
                 {
                     const size_t eq = line.find('=');
                     if (eq == std::string::npos)
@@ -146,48 +253,6 @@ namespace ps2x::settings
                         values.checkUpdates = on;
                     else if (key == "volume")
                         values.volume = number;
-                    else if (key == "dead_zone")
-                        c.deadZone = number;
-                    else if (key == "modern_camera")
-                        c.modernCamera = on;
-                    else if (key == "target_toggle")
-                        c.targetToggle = on;
-                    else if (key == "camera_speed")
-                        c.cameraSpeed = number;
-                    else if (key == "invert_x")
-                        c.invertX = on;
-                    else if (key == "invert_y")
-                        c.invertY = on;
-                    else if (key == "camera_distance")
-                        c.cameraDistance = number;
-                    else if (key == "recenter_seconds")
-                        c.recenterSeconds = number;
-                    else if (key == "sweep_speed")
-                        c.sweepSpeed = number;
-                    else if (key == "mouse")
-                        c.mouse = on;
-                    else if (key == "mouse_speed")
-                        c.mouseSpeed = number;
-                    else if (key == "rumble")
-                        c.rumble = number;
-                    else if (key == "haptics")
-                        c.haptics = on;
-                    else if (key == "adaptive_triggers")
-                        c.triggers = on;
-                    else if (key == "prompts")
-                        c.prompts = std::clamp(std::atoi(value.c_str()), 0, 3);
-                    else if (key == "touchpad")
-                        c.touchpad = on;
-                    else if (key.rfind("bind.", 0) == 0)
-                    {
-                        for (int i = 0; i < kActionCount; ++i)
-                        {
-                            Binding b;
-                            if (key.compare(5, std::string::npos, kActions[i].id) == 0 &&
-                                std::sscanf(value.c_str(), "%d,%d,%d", &b.pad, &b.key[0], &b.key[1]) == 3)
-                                c.bind[i] = b;
-                        }
-                    }
                 }
             }
             if (const char *scale = std::getenv("PS2X_GS_SCALE"))
@@ -203,7 +268,11 @@ namespace ps2x::settings
             if (const char *full = std::getenv("PS2X_FULLSCREEN"))
                 values.fullscreen = full[0] == '1';
             if (const char *modern = std::getenv("PS2X_MODERN_CAMERA"))
-                c.modernCamera = modern[0] == '1';
+            {
+                c.rightStick = modern[0] == '1' ? Use::Both : Use::Targeter;
+                if (c.mouse != Use::Nothing)
+                    c.mouse = c.rightStick;
+            }
             return {sanitize(values), sanitize(c)};
         }
 
@@ -256,6 +325,176 @@ namespace ps2x::settings
         set(kSweepRight, 0, KEY_THREE);
         set(kRecenter, 0, KEY_B);
         return c;
+    }
+
+    bool Controls::usesCamera() const
+    {
+        for (const Use use : {leftStick, rightStick, mouse, touchpad})
+        {
+            if (use == Use::Camera || use == Use::Both)
+                return true;
+        }
+        for (const int action : {kCameraUp, kCameraDown, kCameraLeft, kCameraRight})
+        {
+            if (bind[action].pad != 0 || bind[action].key[0] != 0 || bind[action].key[1] != 0)
+                return true;
+        }
+        return false;
+    }
+
+    std::string writeControls(const Controls &c)
+    {
+        std::ostringstream out;
+        auto use = [](Use value) { return kUses[static_cast<int>(value)]; };
+        out << "left_stick=" << use(c.leftStick) << "\n";
+        out << "right_stick=" << use(c.rightStick) << "\n";
+        out << "mouse_use=" << use(c.mouse) << "\n";
+        out << "touchpad_use=" << use(c.touchpad) << "\n";
+        out << "dead_zone=" << c.deadZone << "\n";
+        out << "target_toggle=" << (c.targetToggle ? 1 : 0) << "\n";
+        out << "camera_speed=" << c.cameraSpeed << "\n";
+        out << "invert_x=" << (c.invertX ? 1 : 0) << "\n";
+        out << "invert_y=" << (c.invertY ? 1 : 0) << "\n";
+        out << "camera_distance=" << c.cameraDistance << "\n";
+        out << "recenter_seconds=" << c.recenterSeconds << "\n";
+        out << "sweep_speed=" << c.sweepSpeed << "\n";
+        out << "mouse_speed=" << c.mouseSpeed << "\n";
+        out << "rumble=" << c.rumble << "\n";
+        out << "haptics=" << (c.haptics ? 1 : 0) << "\n";
+        out << "adaptive_triggers=" << (c.triggers ? 1 : 0) << "\n";
+        out << "prompts=" << c.prompts << "\n";
+        // Apart, because A, B, X and Y are keys and buttons.
+        for (int i = 0; i < kActionCount; ++i)
+            out << "pad." << kActions[i].id << "=" << padName(c.bind[i].pad) << "\n";
+        for (int i = 0; i < kActionCount; ++i)
+        {
+            const std::string first = keyName(c.bind[i].key[0]), second = keyName(c.bind[i].key[1]);
+            out << "key." << kActions[i].id << "=" << first << (first.empty() || second.empty() ? "" : "|") << second << "\n";
+        }
+        return out.str();
+    }
+
+    Controls readControls(const std::string &text)
+    {
+        Controls c = defaultControls();
+        // Up to 0.3.2: switches instead of a use for each stick, and bind.*.
+        // They count only where the file has no new line.
+        bool oldModern = false, oldMouse = false, oldTouchpad = true;
+        bool hasRight = false, hasMouse = false, hasTouchpad = false;
+        Binding old[kActionCount];
+        bool hasOld[kActionCount] = {}, hasPad[kActionCount] = {}, hasKey[kActionCount] = {};
+
+        std::istringstream in(text);
+        std::string line;
+        while (std::getline(in, line))
+        {
+            while (!line.empty() && std::isspace(static_cast<unsigned char>(line.back())))
+                line.pop_back();
+            const size_t eq = line.find('=');
+            if (eq == std::string::npos)
+                continue;
+            const std::string key = line.substr(0, eq);
+            const std::string value = line.substr(eq + 1);
+            const bool on = std::atoi(value.c_str()) != 0;
+            const float number = static_cast<float>(std::atof(value.c_str()));
+            auto use = [&value](Use &target)
+            {
+                for (size_t i = 0; i < std::size(kUses); ++i)
+                {
+                    if (sameName(value, kUses[i]))
+                    {
+                        target = static_cast<Use>(i);
+                        return true;
+                    }
+                }
+                return false;
+            };
+            if (key == "left_stick")
+                use(c.leftStick);
+            else if (key == "right_stick")
+                hasRight = use(c.rightStick);
+            else if (key == "mouse_use")
+                hasMouse = use(c.mouse);
+            else if (key == "touchpad_use")
+                hasTouchpad = use(c.touchpad);
+            else if (key == "modern_camera")
+                oldModern = on;
+            else if (key == "mouse")
+                oldMouse = on;
+            else if (key == "touchpad")
+                oldTouchpad = on;
+            else if (key == "dead_zone")
+                c.deadZone = number;
+            else if (key == "target_toggle")
+                c.targetToggle = on;
+            else if (key == "camera_speed")
+                c.cameraSpeed = number;
+            else if (key == "invert_x")
+                c.invertX = on;
+            else if (key == "invert_y")
+                c.invertY = on;
+            else if (key == "camera_distance")
+                c.cameraDistance = number;
+            else if (key == "recenter_seconds")
+                c.recenterSeconds = number;
+            else if (key == "sweep_speed")
+                c.sweepSpeed = number;
+            else if (key == "mouse_speed")
+                c.mouseSpeed = number;
+            else if (key == "rumble")
+                c.rumble = number;
+            else if (key == "haptics")
+                c.haptics = on;
+            else if (key == "adaptive_triggers")
+                c.triggers = on;
+            else if (key == "prompts")
+                c.prompts = std::clamp(std::atoi(value.c_str()), 0, 3);
+            else if (const size_t dot = key.find('.'); dot != std::string::npos)
+            {
+                const std::string kind = key.substr(0, dot);
+                for (int i = 0; i < kActionCount; ++i)
+                {
+                    if (key.compare(dot + 1, std::string::npos, kActions[i].id) != 0)
+                        continue;
+                    if (kind == "bind")
+                        hasOld[i] = oldBinding(value, old[i]);
+                    else if (kind == "pad")
+                    {
+                        hasPad[i] = true;
+                        c.bind[i].pad = padCode(value.substr(0, value.find('|')));
+                    }
+                    else if (kind == "key")
+                    {
+                        hasKey[i] = true;
+                        c.bind[i].key[0] = c.bind[i].key[1] = 0;
+                        std::istringstream names(value);
+                        std::string name;
+                        for (int slot = 0; slot < 2 && std::getline(names, name, '|');)
+                        {
+                            if (const int code = keyCode(name))
+                                c.bind[i].key[slot++] = code;
+                        }
+                    }
+                }
+            }
+        }
+        if (!hasRight)
+            c.rightStick = oldModern ? Use::Both : Use::Targeter;
+        if (!hasMouse)
+            c.mouse = oldMouse ? (oldModern ? Use::Both : Use::Targeter) : Use::Nothing;
+        if (!hasTouchpad)
+            c.touchpad = oldTouchpad ? Use::Targeter : Use::Nothing;
+        for (int i = 0; i < kActionCount; ++i)
+        {
+            if (hasOld[i] && !hasPad[i])
+                c.bind[i].pad = old[i].pad;
+            if (hasOld[i] && !hasKey[i])
+            {
+                c.bind[i].key[0] = old[i].key[0];
+                c.bind[i].key[1] = old[i].key[1];
+            }
+        }
+        return sanitize(c);
     }
 
     Controls controls()

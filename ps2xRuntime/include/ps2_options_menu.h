@@ -9,7 +9,8 @@ class PS2OptionsMenu
 public:
     bool draw(); // true: the player wants to quit
     // The settings alone, inside a window of the caller (the launcher).
-    static void drawTabs();
+    static void drawTabs(float width = 0.0f); // of the bindings; 0: as wide as they need
+    static void cancelCapture();              // stop waiting for a new binding
 };
 
 #endif // PS2_OPTIONS_MENU_H

@@ -42,7 +42,9 @@ and the newest file from the `logs` folder.
 - **Widescreen**, from 16:10 to 32:9, that shows more of the world.
 - **A modern camera** on the right stick if you want one. Hold L3 and the stick sweeps Rau's
   targeter as it always did.
-- **Controllers.** Every button can be changed. A DualSense gets haptics (over USB), adaptive triggers and
+- **Your own controls.** Every button, key and stick direction can be changed, and each stick, the mouse and the
+  touchpad can move Rau, turn the camera or sweep the targeter.
+- **Controllers.** A DualSense gets haptics (over USB), adaptive triggers and
   the touchpad as a targeter; on Linux it only rumbles so far. Button pictures in the game follow the controller you're holding.
 - **Ray tracing**, if you want it: with NVIDIA's [RTX Remix](https://github.com/NVIDIAGameWorks/rtx-remix) the
   levels are lit by path tracing. It's experimental, for Windows and graphics cards with ray tracing, and a
@@ -98,7 +100,7 @@ cmake --build out/build -j
 out/build/ps2xRuntime/ps2EntryRunner
 ```
 
-`python tools/package.py 0.3.2` packs it as a release, with Clang in it. Releases are made by
+`python tools/package.py 0.4.0` packs it as a release, with Clang in it. Releases are made by
 [GitHub Actions](.github/workflows/release.yml) from a tag.
 
 What happens on the first Play: `ps2_recomp` turns the disc's program into C++, Clang compiles that, and

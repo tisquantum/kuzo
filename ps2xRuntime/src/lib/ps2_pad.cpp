@@ -114,12 +114,8 @@ namespace
 
     constexpr float kPi = 3.14159265f;
 
-    struct Stick
-    {
-        float x = 0.0f;
-        float y = 0.0f;
-        float length() const { return std::sqrt(x * x + y * y); }
-    };
+    using ps2x::input::Stick;
+    using ps2x::settings::Use;
 
     bool padLog()
     {
@@ -254,7 +250,7 @@ namespace
         static Stick centre;
         static int id = -1;
         const ps2x::dualsense::Touch touch = ps2x::dualsense::touch();
-        if (!controls.touchpad || !touch.down)
+        if (controls.touchpad == Use::Nothing || !touch.down)
         {
             id = -1;
             return {};
@@ -278,10 +274,48 @@ namespace
         return {direction.x * push, direction.y * push};
     }
 
+    // Each notch of the wheel is a press of this length, one after another.
+    constexpr auto kNotch = std::chrono::milliseconds(60);
+    std::mutex g_wheelMutex;
+    float g_wheelTurned = 0.0f; // not pressed yet
+    int g_wheelDown = 0;        // the code that is down now
+    Clock::time_point g_wheelUntil{};
+
+    int wheelPressed()
+    {
+        std::lock_guard<std::mutex> lock(g_wheelMutex);
+        const Clock::time_point now = Clock::now();
+        if (now < g_wheelUntil)
+            return g_wheelDown;
+        // Up for as long between two notches, so that each one counts.
+        if (now < g_wheelUntil + kNotch || std::fabs(g_wheelTurned) < 1.0f)
+            return 0;
+        const bool up = g_wheelTurned > 0.0f;
+        g_wheelTurned += up ? -1.0f : 1.0f;
+        g_wheelDown = up ? ps2x::settings::kWheelUp : ps2x::settings::kWheelDown;
+        g_wheelUntil = now + kNotch;
+        return g_wheelDown;
+    }
+
+    // 0..1: a button is all or nothing, a direction of a stick is not.
+    float padPush(int gamepad, int code, float zone)
+    {
+        using namespace ps2x::settings;
+        if (gamepad < 0 || code == 0)
+            return 0.0f;
+        if (code < kPadAxis)
+            return IsGamepadButtonDown(gamepad, code) ? 1.0f : 0.0f;
+        if (code >= kPadAxisEnd)
+            return 0.0f;
+        const float value = GetGamepadAxisMovement(gamepad, (code - kPadAxis) / 2) * ((code - kPadAxis) % 2 ? 1.0f : -1.0f);
+        return std::clamp((value - zone) / std::max(0.05f, 0.95f - zone), 0.0f, 1.0f);
+    }
+
     // What the devices say this frame, by action.
     struct Held
     {
         bool action[ps2x::settings::kActionCount] = {};
+        float push[ps2x::settings::kActionCount] = {};
         Stick left;
         Stick right;
     };
@@ -294,20 +328,26 @@ namespace
         // Alt+Enter switches fullscreen: the game must not see the Enter.
         const bool alt = IsKeyDown(KEY_LEFT_ALT) || IsKeyDown(KEY_RIGHT_ALT);
         bool byPad = false, byKey = false;
+        const bool mouse = controls.mouse != Use::Nothing && focused;
+        const int wheel = wheelPressed();
         for (int i = 0; i < kActionCount; ++i)
         {
             const Binding &bind = controls.bind[i];
-            bool down = gamepad >= 0 && bind.pad != 0 && IsGamepadButtonDown(gamepad, bind.pad);
+            const float push = padPush(gamepad, bind.pad, controls.deadZone);
+            bool down = false;
             for (const int key : bind.key)
             {
-                if (key >= kMouseButton)
-                    down = down || (controls.mouse && focused && ps2x::host::mouseButtonDown(key - kMouseButton));
+                if (key == kWheelUp || key == kWheelDown)
+                    down = down || (mouse && wheel == key);
+                else if (key >= kMouseButton)
+                    down = down || (mouse && ps2x::host::mouseButtonDown(key - kMouseButton));
                 else if (key != 0 && !(alt && key == KEY_ENTER))
                     down = down || IsKeyDown(key);
             }
-            held.action[i] = down;
-            byPad = byPad || (gamepad >= 0 && bind.pad != 0 && IsGamepadButtonDown(gamepad, bind.pad));
-            byKey = byKey || down;
+            held.push[i] = down ? 1.0f : push;
+            held.action[i] = held.push[i] > 0.5f;
+            byPad = byPad || push > 0.5f;
+            byKey = byKey || held.action[i];
         }
         if (byPad)
             g_keyboardInUse = false;
@@ -320,17 +360,15 @@ namespace
             held.right = deadZone({GetGamepadAxisMovement(gamepad, GAMEPAD_AXIS_RIGHT_X),
                                    GetGamepadAxisMovement(gamepad, GAMEPAD_AXIS_RIGHT_Y)}, controls.deadZone);
         }
-        auto keys = [&held](Stick &stick, int up, int down, int left, int right)
-        {
-            Stick add{static_cast<float>(held.action[right]) - static_cast<float>(held.action[left]),
-                      static_cast<float>(held.action[down]) - static_cast<float>(held.action[up])};
-            const float length = add.length();
-            if (length > 0.0f)
-                stick = {add.x / length, add.y / length};
-        };
-        keys(held.left, kMoveUp, kMoveDown, kMoveLeft, kMoveRight);
-        keys(held.right, kLookUp, kLookDown, kLookLeft, kLookRight);
         return held;
+    }
+
+    // Four bindings as a stick.
+    Stick pushed(const Held &held, int up, int down, int left, int right)
+    {
+        const Stick stick{held.push[right] - held.push[left], held.push[down] - held.push[up]};
+        const float length = stick.length();
+        return length > 1.0f ? Stick{stick.x / length, stick.y / length} : stick;
     }
 
     char keyLetter(int key)
@@ -392,9 +430,15 @@ namespace
         ps2x::prompts::show(letters, style == 2);
     }
 
-    // Sends the right stick, the mouse and the sweep keys to the targeter
-    // (returned: what the game sees as its right stick) or to the camera.
-    Stick routeRightStick(const Controls &controls, const Held &held, bool mouseActive)
+    struct GameSticks
+    {
+        Stick left;  // Rau
+        Stick right; // the targeter
+    };
+
+    // Sends sticks, touchpad, mouse and bindings to what they drive: the
+    // game's two sticks (returned) and the camera.
+    GameSticks routeSticks(const Controls &controls, const Held &held, bool mouseActive)
     {
         using namespace ps2x::settings;
         static Clock::time_point last{};
@@ -416,7 +460,18 @@ namespace
         targetWas = hold;
         if (!controls.targetToggle)
             targetOn = false;
-        const bool aiming = !controls.modernCamera || (controls.targetToggle ? targetOn : hold);
+        const bool aiming = controls.targetToggle ? targetOn : hold;
+        const bool mouseAims = controls.mouse == Use::Targeter || (controls.mouse == Use::Both && aiming);
+        ps2x::input::Routed sticks = ps2x::input::route(controls, held.left, held.right, touchStick(controls), aiming);
+        // Bindings go before sticks.
+        auto bound = [&held](Stick &stick, int up, int down, int left, int right)
+        {
+            if (const Stick keys = pushed(held, up, down, left, right); keys.length() > 0.0f)
+                stick = keys;
+        };
+        bound(sticks.move, kMoveUp, kMoveDown, kMoveLeft, kMoveRight);
+        bound(sticks.camera, kCameraUp, kCameraDown, kCameraLeft, kCameraRight);
+        bound(sticks.targeter, kAimUp, kAimDown, kAimLeft, kAimRight);
 
         float mouseX = 0.0f;
         float mouseY = 0.0f;
@@ -425,8 +480,7 @@ namespace
         else
             ps2x::host::releaseMouse();
 
-        Stick beam;
-        if (aiming)
+        if (mouseAims)
         {
             if (mouseX != 0.0f || mouseY != 0.0f)
             {
@@ -439,13 +493,13 @@ namespace
             }
             // With the modifier the beam stays until it is let go; without
             // one it goes out shortly after the mouse stops.
-            else if (!controls.modernCamera && now - mouseMoved > std::chrono::milliseconds(600))
+            else if (controls.mouse == Use::Targeter && !aiming && now - mouseMoved > std::chrono::milliseconds(600))
                 mouseAim = {};
-            beam = held.right.length() > 0.0f ? held.right : mouseAim;
         }
         else
             mouseAim = {};
 
+        Stick beam = sticks.targeter.length() > 0.0f ? sticks.targeter : mouseAim;
         const float turn = static_cast<float>(held.action[kSweepRight]) - static_cast<float>(held.action[kSweepLeft]);
         if (turn != 0.0f)
         {
@@ -455,32 +509,63 @@ namespace
             sweepEnd = now;
             beam = {std::sin(sweepAngle), -std::cos(sweepAngle)};
         }
-        if (const Stick touch = touchStick(controls); touch.length() > 0.0f)
-            beam = touch;
 
         std::lock_guard<std::mutex> lock(g_cameraMutex);
         const bool recenter = held.action[kRecenter];
         g_camera.recenter = g_camera.recenter || (recenter && !recenterWas);
         recenterWas = recenter;
-        g_camera.moving = held.left.length() > 0.0f;
-        g_camera.stickX = g_camera.stickY = 0.0f;
-        if (controls.modernCamera && !aiming)
+        g_camera.moving = sticks.move.length() > 0.0f;
+        const float signX = controls.invertX ? -1.0f : 1.0f;
+        const float signY = controls.invertY ? -1.0f : 1.0f;
+        // Squared for fine control near the middle.
+        const float curve = sticks.camera.length() * controls.cameraSpeed;
+        g_camera.stickX = sticks.camera.x * curve * signX;
+        g_camera.stickY = sticks.camera.y * curve * signY;
+        if (!mouseAims && (controls.mouse == Use::Camera || controls.mouse == Use::Both))
         {
-            const float signX = controls.invertX ? -1.0f : 1.0f;
-            const float signY = controls.invertY ? -1.0f : 1.0f;
-            // Squared for fine control near the middle.
-            const float curve = held.right.length() * controls.cameraSpeed;
-            g_camera.stickX = held.right.x * curve * signX;
-            g_camera.stickY = held.right.y * curve * signY;
             g_camera.mouseX += mouseX * 0.0025f * controls.mouseSpeed * signX;
             g_camera.mouseY += mouseY * 0.0025f * controls.mouseSpeed * signY;
         }
-        return beam;
+        return {sticks.move, beam};
     }
 }
 
 namespace ps2x::input
 {
+    float Stick::length() const { return std::sqrt(x * x + y * y); }
+
+    Routed route(const Controls &controls, const Stick &left, const Stick &right, const Stick &touch, bool aiming)
+    {
+        Routed out;
+        auto send = [&](Use use, const Stick &stick)
+        {
+            Stick *to = nullptr;
+            switch (use)
+            {
+            case Use::Move: to = &out.move; break;
+            case Use::Camera: to = &out.camera; break;
+            case Use::Targeter: to = &out.targeter; break;
+            case Use::Both: to = aiming ? &out.targeter : &out.camera; break;
+            default: return;
+            }
+            if (stick.length() > to->length())
+                *to = stick;
+        };
+        send(controls.leftStick, left);
+        send(controls.rightStick, right);
+        send(controls.touchpad, touch);
+        return out;
+    }
+
+    void addWheel(float notches)
+    {
+        if (notches == 0.0f)
+            return;
+        std::lock_guard<std::mutex> lock(g_wheelMutex);
+        // A long spin stops soon after the wheel does.
+        g_wheelTurned = std::clamp(g_wheelTurned + notches, -3.0f, 3.0f);
+    }
+
     Camera takeCamera()
     {
         std::lock_guard<std::mutex> lock(g_cameraMutex);
@@ -536,7 +621,7 @@ bool PSPadBackend::readState(int port, int /*slot*/, uint8_t *data, size_t size)
     // The options menu (overlay) has the keyboard and mouse.
     const bool overlay = GsGpuOverlayActive();
     const bool focused = ps2x::host::windowFocused();
-    const bool mouseActive = controls.mouse && focused && !overlay;
+    const bool mouseActive = controls.mouse != Use::Nothing && focused && !overlay;
     g_mouseCaptured.store(mouseActive, std::memory_order_release);
 
     ps2x::dualsense::start();
@@ -553,6 +638,12 @@ bool PSPadBackend::readState(int port, int /*slot*/, uint8_t *data, size_t size)
     if (scripted & 0xF00000u)
         held.right = {(scripted & 0x800000u) ? 1.0f : (scripted & 0x400000u) ? -1.0f : 0.0f,
                       (scripted & 0x200000u) ? 1.0f : (scripted & 0x100000u) ? -1.0f : 0.0f};
+    auto look = [&held](Stick &stick, int up, int down, int left, int right)
+    {
+        if (const Stick keys = pushed(held, up, down, left, right); keys.length() > 0.0f)
+            stick = keys;
+    };
+    look(held.right, kLookUp, kLookDown, kLookLeft, kLookRight);
     held.action[kTargetHold] |= (scripted & 0x1000000u) != 0u;
     held.action[kSweepLeft] |= (scripted & 0x2000000u) != 0u;
     held.action[kSweepRight] |= (scripted & 0x4000000u) != 0u;
@@ -568,13 +659,27 @@ bool PSPadBackend::readState(int port, int /*slot*/, uint8_t *data, size_t size)
     }
     btns &= static_cast<uint16_t>(~scripted);
 
-    const Stick beam = routeRightStick(controls, held, mouseActive);
+    const GameSticks sticks = routeSticks(controls, held, mouseActive);
+    if (padLog())
+    {
+        static Clock::time_point logged{};
+        std::lock_guard<std::mutex> lock(g_cameraMutex);
+        const bool used = sticks.left.length() > 0.0f || sticks.right.length() > 0.0f || btns != 0xFFFFu ||
+                          g_camera.stickX != 0.0f || g_camera.stickY != 0.0f || g_camera.mouseX != 0.0f || g_camera.mouseY != 0.0f;
+        if (used && Clock::now() - logged > std::chrono::milliseconds(200))
+        {
+            logged = Clock::now();
+            std::fprintf(stderr, "pad: move %.2f %.2f targeter %.2f %.2f camera %.2f %.2f mouse %.3f %.3f buttons %04x\n",
+                         sticks.left.x, sticks.left.y, sticks.right.x, sticks.right.y, g_camera.stickX, g_camera.stickY,
+                         g_camera.mouseX, g_camera.mouseY, static_cast<unsigned>(static_cast<uint16_t>(~btns)));
+        }
+    }
     data[2] = static_cast<uint8_t>(btns & 0xFF);
     data[3] = static_cast<uint8_t>(btns >> 8);
-    data[4] = axisByte(beam.x);
-    data[5] = axisByte(beam.y);
-    data[6] = axisByte(held.left.x);
-    data[7] = axisByte(held.left.y);
+    data[4] = axisByte(sticks.right.x);
+    data[5] = axisByte(sticks.right.y);
+    data[6] = axisByte(sticks.left.x);
+    data[7] = axisByte(sticks.left.y);
     std::memcpy(s_last, data, sizeof(s_last));
     return true;
 }

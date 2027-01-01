@@ -5,6 +5,8 @@
 #include <string>
 #include <vector>
 
+#include "runtime/ps2_settings.h"
+
 // Player input between the devices and the game (ps2_pad.cpp): bindings, dead
 // zone, and where the right stick goes. The PS2 pad only ever sees the result;
 // the modern camera is read by the game hooks (main.cpp).
@@ -21,6 +23,24 @@ namespace ps2x::input
     };
     // The camera input gathered since the last call (game thread).
     Camera takeCamera();
+
+    struct Stick
+    {
+        float x = 0.0f; // -1..1, right and down positive
+        float y = 0.0f;
+        float length() const;
+    };
+    // Where sticks go, by what the settings say each one drives.
+    struct Routed
+    {
+        Stick move, camera, targeter;
+    };
+    // `aiming`: the targeter modifier is on. Of several sticks with the same
+    // job, the one pushed furthest counts.
+    Routed route(const settings::Controls &controls, const Stick &left, const Stick &right, const Stick &touch, bool aiming);
+
+    // Turns of the mouse wheel, up positive (main thread, every frame).
+    void addWheel(float notches);
 
     // True while the script (PS2X_PAD_PRESS) or a level shortcut drives the
     // game: focus changes must not pause it.

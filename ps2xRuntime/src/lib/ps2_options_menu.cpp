@@ -48,9 +48,15 @@ namespace
     }
 
     using ps2x::settings::Controls;
+    using ps2x::settings::Use;
 
     const char *padButtonName(int button)
     {
+        static const char *const kAxes[] = {"L stick left", "L stick right", "L stick up", "L stick down",
+                                            "R stick left", "R stick right", "R stick up", "R stick down"};
+        static_assert(std::size(kAxes) == ps2x::settings::kPadAxisEnd - ps2x::settings::kPadAxis);
+        if (button >= ps2x::settings::kPadAxis && button < ps2x::settings::kPadAxisEnd)
+            return kAxes[button - ps2x::settings::kPadAxis];
         static const char *const kNames[] = {
             "-", "D-pad up", "D-pad right", "D-pad down", "D-pad left", "Y / Triangle", "B / Circle", "A / Cross", "X / Square",
             "LB / L1", "LT / L2", "RB / R1", "RT / R2", "Back / Select", "Guide", "Start", "L3 (stick in)", "R3 (stick in)"};
@@ -75,7 +81,9 @@ namespace
             {ps2x::settings::kMouseButton + MOUSE_BUTTON_RIGHT, "Right mouse"},
             {ps2x::settings::kMouseButton + MOUSE_BUTTON_MIDDLE, "Middle mouse"},
             {ps2x::settings::kMouseButton + MOUSE_BUTTON_SIDE, "Mouse 4"},
-            {ps2x::settings::kMouseButton + MOUSE_BUTTON_EXTRA, "Mouse 5"}};
+            {ps2x::settings::kMouseButton + MOUSE_BUTTON_EXTRA, "Mouse 5"},
+            {ps2x::settings::kWheelUp, "Wheel up"},
+            {ps2x::settings::kWheelDown, "Wheel down"}};
         for (const Named &named : kNamed)
         {
             if (named.key == key)
@@ -96,6 +104,25 @@ namespace
     int g_waitAction = -1;
     int g_waitSlot = 0;
     int g_waitFrames = 0;
+    int g_navFlags = 0;
+
+    // While waiting, buttons and keys must not also move through the menu.
+    constexpr int kNavFlags = ImGuiConfigFlags_NavEnableGamepad | ImGuiConfigFlags_NavEnableKeyboard;
+    void beginWait(int action, int slot)
+    {
+        g_waitAction = action;
+        g_waitSlot = slot;
+        g_waitFrames = 0;
+        g_navFlags = ImGui::GetIO().ConfigFlags & kNavFlags;
+        ImGui::GetIO().ConfigFlags &= ~kNavFlags;
+    }
+    void endWait()
+    {
+        if (g_waitAction < 0)
+            return;
+        g_waitAction = -1;
+        ImGui::GetIO().ConfigFlags |= g_navFlags;
+    }
 
     // Takes the next press for the waiting binding; true when one was set.
     bool capturePress(Controls &controls)
@@ -114,7 +141,7 @@ namespace
         if (IsKeyPressed(KEY_BACKSPACE))
         {
             (g_waitSlot == 0 ? bind.pad : bind.key[g_waitSlot - 1]) = 0;
-            g_waitAction = -1;
+            endWait();
             return true;
         }
         if (g_waitSlot == 0)
@@ -126,13 +153,24 @@ namespace
                     if (IsGamepadAvailable(pad) && IsGamepadButtonPressed(pad, button))
                     {
                         bind.pad = button;
-                        g_waitAction = -1;
+                        endWait();
+                        return true;
+                    }
+                }
+                // A direction of a stick, far enough to be meant.
+                for (int code = ps2x::settings::kPadAxis; IsGamepadAvailable(pad) && code < ps2x::settings::kPadAxisEnd; ++code)
+                {
+                    const int axis = code - ps2x::settings::kPadAxis;
+                    if (GetGamepadAxisMovement(pad, axis / 2) * (axis % 2 ? 1.0f : -1.0f) > 0.75f)
+                    {
+                        bind.pad = code;
+                        endWait();
                         return true;
                     }
                 }
             }
             if (IsKeyPressed(KEY_ESCAPE))
-                g_waitAction = -1;
+                endWait();
             return false;
         }
         for (int button = MOUSE_BUTTON_LEFT; button <= MOUSE_BUTTON_EXTRA; ++button)
@@ -140,15 +178,21 @@ namespace
             if (IsMouseButtonPressed(button))
             {
                 bind.key[g_waitSlot - 1] = ps2x::settings::kMouseButton + button;
-                g_waitAction = -1;
+                endWait();
                 return true;
             }
+        }
+        if (const float wheel = GetMouseWheelMove(); wheel != 0.0f)
+        {
+            bind.key[g_waitSlot - 1] = wheel > 0.0f ? ps2x::settings::kWheelUp : ps2x::settings::kWheelDown;
+            endWait();
+            return true;
         }
         const int key = GetKeyPressed();
         if (key == 0 || (key >= KEY_F1 && key <= KEY_F12)) // F keys belong to the program
             return false;
         bind.key[g_waitSlot - 1] = key;
-        g_waitAction = -1;
+        endWait();
         return true;
     }
 
@@ -164,18 +208,12 @@ namespace
     bool drawCamera(Controls &c)
     {
         bool changed = false;
-        int style = c.modernCamera ? 1 : 0;
-        if (ImGui::Combo("Right stick", &style, "Sweeps the targeter (original)\0Turns the camera (modern)\0"))
-        {
-            c.modernCamera = style == 1;
-            changed = true;
-        }
-        if (c.modernCamera)
+        if (c.leftStick == Use::Both || c.rightStick == Use::Both || c.mouse == Use::Both || c.touchpad == Use::Both)
         {
             char key[32];
             const ps2x::settings::Binding &bind = c.bind[ps2x::settings::kTargetHold];
             keyName(bind.key[0], key, sizeof(key));
-            ImGui::TextDisabled("To target: %s [%s] or [%s], then sweep with the right stick.",
+            ImGui::TextDisabled("To target: %s [%s] or [%s], then sweep.",
                                 c.targetToggle ? "press" : "hold", padButtonName(bind.pad), key);
             int toggle = c.targetToggle ? 1 : 0;
             if (ImGui::Combo("Targeter modifier", &toggle, "Hold\0Press to switch on and off\0"))
@@ -183,6 +221,9 @@ namespace
                 c.targetToggle = toggle == 1;
                 changed = true;
             }
+        }
+        if (c.usesCamera())
+        {
             changed |= percent("Camera speed", c.cameraSpeed, 0.25f, 3.0f);
             changed |= ImGui::Checkbox("Invert left/right", &c.invertX);
             ImGui::SameLine();
@@ -191,6 +232,9 @@ namespace
             changed |= ImGui::SliderFloat("Back to the game's camera", &c.recenterSeconds, 0.0f, 10.0f,
                                           c.recenterSeconds < 0.05f ? "never" : "after %.1f s of walking");
         }
+        else
+            ImGui::TextDisabled("The game moves the camera.");
+        ImGui::TextDisabled("Controls tab: which stick, mouse or touchpad turns it.");
         ImGui::Separator();
         changed |= percent("Sweep key speed", c.sweepSpeed, 0.25f, 3.0f);
         ImGui::TextDisabled("\"Sweep targeter left/right\" (Controls tab) turn the targeter without a stick.");
@@ -210,9 +254,45 @@ namespace
         return false;
     }
 
-    bool drawControls(Controls &c)
+    bool pickUse(const char *label, Use &use, bool move)
+    {
+        static constexpr struct
+        {
+            Use use;
+            const char *label;
+        } kUses[] = {{Use::Nothing, "Nothing"}, {Use::Move, "Moves Rau"}, {Use::Camera, "Turns the camera"},
+                     {Use::Targeter, "Sweeps the targeter"}, {Use::Both, "Camera, or targeter with the modifier"}};
+        const char *now = "";
+        for (const auto &entry : kUses)
+        {
+            if (entry.use == use)
+                now = entry.label;
+        }
+        bool changed = false;
+        if (ImGui::BeginCombo(label, now))
+        {
+            for (const auto &entry : kUses)
+            {
+                if ((move || entry.use != Use::Move) && ImGui::Selectable(entry.label, entry.use == use))
+                {
+                    use = entry.use;
+                    changed = true;
+                }
+            }
+            ImGui::EndCombo();
+        }
+        return changed;
+    }
+
+    bool drawControls(Controls &c, float width)
     {
         bool changed = false;
+        changed |= pickUse("Left stick", c.leftStick, true);
+        changed |= pickUse("Right stick", c.rightStick, true);
+        changed |= pickUse("Mouse", c.mouse, false);
+        if (c.mouse != Use::Nothing)
+            changed |= percent("Mouse speed", c.mouseSpeed, 0.1f, 5.0f);
+        ImGui::TextDisabled("Steam Deck: set a trackpad to Mouse or a stick in Steam, then pick its job here.");
         changed |= percent("Stick dead zone", c.deadZone, 0.0f, 0.5f);
         changed |= percent("Rumble", c.rumble, 0.0f, 1.0f);
         changed |= ImGui::Combo("Button pictures", &c.prompts, "Device in use\0PlayStation\0Xbox\0Keyboard\0");
@@ -221,25 +301,24 @@ namespace
                                                              : "not connected";
         if (ImGui::TreeNode("dualsense", "DualSense (%s)", dualsense))
         {
-            changed |= ImGui::Checkbox("Touchpad sweeps the targeter", &c.touchpad);
+            changed |= pickUse("Touchpad", c.touchpad, true);
             changed |= ImGui::Checkbox("Adaptive triggers", &c.triggers);
             changed |= ImGui::Checkbox("Haptics instead of rumble (USB cable only)", &c.haptics);
             ImGui::TreePop();
         }
-        changed |= ImGui::Checkbox("Use the mouse as the right stick", &c.mouse);
-        if (c.mouse)
-            changed |= percent("Mouse speed", c.mouseSpeed, 0.1f, 5.0f);
         if (g_waitAction >= 0)
             ImGui::TextColored(ImVec4(1.0f, 0.7f, 0.2f, 1.0f), "Press the new %s for \"%s\" (Backspace clears)",
-                               g_waitSlot == 0 ? "controller button" : "key or mouse button",
+                               g_waitSlot == 0 ? "button or stick direction" : "key, mouse button or wheel",
                                ps2x::settings::actionInfo(g_waitAction).label);
         else
-            ImGui::TextDisabled("Click a binding to change it.");
+            ImGui::TextDisabled(c.mouse == Use::Nothing ? "Click a binding to change it. Mouse buttons need a job for the mouse."
+                                                            : "Click a binding to change it.");
+        const float em = ImGui::GetFontSize();
         if (ImGui::BeginTable("bindings", 4, ImGuiTableFlags_ScrollY | ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV,
-                              ImVec2(560.0f, 240.0f)))
+                              ImVec2(width > 0.0f ? width : 43.0f * em, 18.5f * em)))
         {
             ImGui::TableSetupScrollFreeze(0, 1);
-            ImGui::TableSetupColumn("Action", ImGuiTableColumnFlags_WidthFixed, 185.0f);
+            ImGui::TableSetupColumn("Action", ImGuiTableColumnFlags_WidthFixed, 12.5f * em);
             ImGui::TableSetupColumn("Controller");
             ImGui::TableSetupColumn("Key");
             ImGui::TableSetupColumn("Second key");
@@ -262,11 +341,7 @@ namespace
                     const bool waiting = g_waitAction == action && g_waitSlot == slot;
                     std::snprintf(label, sizeof(label), "%s##%d", waiting ? "..." : name, slot);
                     if (ImGui::Selectable(label, waiting) && g_waitAction < 0)
-                    {
-                        g_waitAction = action;
-                        g_waitSlot = slot;
-                        g_waitFrames = 0;
-                    }
+                        beginWait(action, slot);
                 }
                 ImGui::PopID();
             }
@@ -323,7 +398,9 @@ namespace
 #endif
 }
 
-void PS2OptionsMenu::drawTabs()
+void PS2OptionsMenu::cancelCapture() { endWait(); }
+
+void PS2OptionsMenu::drawTabs(float width)
 {
     ps2x::settings::Values values = ps2x::settings::get();
     bool changed = false;
@@ -426,7 +503,7 @@ void PS2OptionsMenu::drawTabs()
         }
         if (ImGui::BeginTabItem("Controls", nullptr, tab(2)))
         {
-            controlsChanged |= drawControls(controls);
+            controlsChanged |= drawControls(controls, width);
             ImGui::EndTabItem();
         }
         if (ImGui::BeginTabItem("Game", nullptr, tab(3)))
@@ -474,7 +551,7 @@ bool PS2OptionsMenu::draw()
     ImGui::End();
     rlImGuiEnd();
     if (!open)
-        g_waitAction = -1;
+        endWait();
     if (!open)
         GsGpuSetOverlay(false);
     return quit;

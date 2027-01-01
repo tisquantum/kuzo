@@ -23,6 +23,19 @@ Keep the `kit` folder next to `kuzo.exe` (on Linux also `lib`): it holds what bu
 - F3: frame rate counter
 - F12: screenshot
 
+Controls: in Settings, under Controls, pick what the left stick, the right stick, the mouse and a DualSense's
+touchpad do: move Rau, turn the camera, sweep the targeter, or turn the camera and sweep the targeter while you
+hold the modifier (L3). Below that is every button and key. Click one, then press the new button, push a stick
+or turn the wheel.
+
+Steam Deck: Steam decides what a trackpad looks like to a game, so set it there first, in the controller
+settings of the game.
+
+- Targeter on the trackpad, camera on the right stick: set the right trackpad to Mouse in Steam. In Kuzo, set
+  Mouse to "Sweeps the targeter" and Right stick to "Turns the camera".
+- The same, with the trackpad as a real analog stick: set the right trackpad to Joystick (right stick), and the
+  right stick to Mouse. In Kuzo, set Right stick to "Sweeps the targeter" and Mouse to "Turns the camera".
+
 When there is a new version, the launcher says so, and Update installs it. To see whether there is one
 it asks GitHub when it opens; you can turn that off in Settings, under Game.
 

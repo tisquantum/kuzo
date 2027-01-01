@@ -1,5 +1,7 @@
 #pragma once
 
+#include <string>
+
 // User settings that can change while the game runs (the F2 options menu).
 // Loaded once from ps2x_settings.ini in the working directory; environment
 // variables override the file (PS2X_GS_SCALE, PS2X_ASPECT, PS2X_KRI_FPS).
@@ -36,6 +38,8 @@ namespace ps2x::settings
         kTargetHold,                               // right stick (or mouse) sweeps the targeter while held
         kSweepLeft, kSweepRight,                   // turn the targeter without a stick
         kRecenter,                                 // camera back behind the player
+        kCameraUp, kCameraDown, kCameraLeft, kCameraRight, // whatever the sticks do
+        kAimUp, kAimDown, kAimLeft, kAimRight,             // the targeter, the same way
         kActionCount
     };
     struct ActionInfo
@@ -47,17 +51,35 @@ namespace ps2x::settings
 
     struct Binding
     {
-        int pad = 0;          // raylib GamepadButton, 0 none
+        int pad = 0;          // raylib GamepadButton, or kPadAxis + 2 * GamepadAxis (+ 1: right or down); 0 none
         int key[2] = {0, 0};  // raylib KeyboardKey, or kMouseButton + MouseButton
     };
+    constexpr int kPadAxis = 100;
+    constexpr int kPadAxisEnd = kPadAxis + 8; // the two sticks
     constexpr int kMouseButton = 1000;
+    constexpr int kWheelUp = 1100;
+    constexpr int kWheelDown = 1101;
+
+    // What a stick, the mouse or the touchpad drives.
+    enum class Use
+    {
+        Nothing,
+        Move,
+        Camera,
+        Targeter,
+        Both, // the camera, and the targeter while kTargetHold is on
+        Count
+    };
 
     // Kept apart from Values, which is copied on every GS draw.
     struct Controls
     {
         Binding bind[kActionCount];
         float deadZone = 0.10f;        // both sticks, 0..0.5
-        bool modernCamera = false;     // right stick: false = the game's targeter, true = camera
+        Use leftStick = Use::Move;
+        Use rightStick = Use::Targeter;
+        Use mouse = Use::Nothing;      // never Move; its buttons and wheel work unless this is Nothing
+        Use touchpad = Use::Targeter;  // DualSense: a finger on it is a stick
         bool targetToggle = false;     // kTargetHold: press to switch instead of hold
         float cameraSpeed = 1.0f;      // 0.25..3, stick
         bool invertX = false;
@@ -65,17 +87,23 @@ namespace ps2x::settings
         float cameraDistance = 1.0f;   // 0.7..1.6
         float recenterSeconds = 3.0f;  // walking this long without camera input returns to the game's camera; 0 never
         float sweepSpeed = 1.0f;       // 0.25..3, kSweepLeft/Right
-        bool mouse = false;            // mouse acts as the right stick
         float mouseSpeed = 1.0f;       // 0.1..5
         float rumble = 1.0f;           // 0..1
         bool haptics = true;           // DualSense over USB: pulses on the actuators instead of motors
         bool triggers = true;          // DualSense: resistance on L2/R2 by what is bound there
         int prompts = 0;               // button pictures: 0 the device in use, 1 PlayStation, 2 Xbox, 3 keyboard
-        bool touchpad = true;          // DualSense: a finger on the touchpad sweeps the targeter
+
+        bool usesCamera() const;       // something turns the camera
     };
     Controls defaultControls();
     Controls controls();
     void setControls(const Controls &controls);
+
+    // The controls' lines of the settings file. Bindings are written with
+    // RecompLauncher's names, which sets them too (recomplauncher.json).
+    std::string writeControls(const Controls &controls);
+    // Takes files of every version; what is missing keeps its default.
+    Controls readControls(const std::string &text);
 
     Values get();
     void set(const Values &values);
