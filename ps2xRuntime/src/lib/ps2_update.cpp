@@ -22,8 +22,6 @@
 #endif
 #include <windows.h>
 #include <shellapi.h>
-#include <winhttp.h>
-#pragma comment(lib, "winhttp.lib")
 #elif defined(PS2X_X11)
 #include <cerrno>
 #include <csignal>
@@ -264,77 +262,14 @@ namespace ps2x::update
         using Part = std::function<bool(const char *data, size_t size)>;
 
 #if defined(_WIN32)
-        struct Internet
-        {
-            HINTERNET handle = nullptr;
-            ~Internet()
-            {
-                if (handle)
-                    WinHttpCloseHandle(handle);
-            }
-        };
-
-        bool get(const std::string &url, const std::atomic<bool> &, const Part &part)
-        {
-            const std::wstring wide(url.begin(), url.end());
-            wchar_t host[256] = L"", path[4096] = L"";
-            URL_COMPONENTS parts{};
-            parts.dwStructSize = sizeof(parts);
-            parts.lpszHostName = host;
-            parts.dwHostNameLength = static_cast<DWORD>(std::size(host));
-            parts.lpszUrlPath = path;
-            parts.dwUrlPathLength = static_cast<DWORD>(std::size(path));
-            if (!WinHttpCrackUrl(wide.c_str(), 0, 0, &parts) || parts.nScheme != INTERNET_SCHEME_HTTPS)
-                return false;
-            Internet session{WinHttpOpen(L"Kuzo", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0)};
-            if (!session.handle)
-                return false;
-            WinHttpSetTimeouts(session.handle, 8000, 8000, 15000, 15000);
-            Internet server{WinHttpConnect(session.handle, host, parts.nPort, 0)};
-            if (!server.handle)
-                return false;
-            // Redirects are followed, but never from https to http (WinHTTP's default).
-            Internet request{WinHttpOpenRequest(server.handle, L"GET", path, nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE)};
-            DWORD status = 0, size = sizeof(status);
-            if (!request.handle || !WinHttpSendRequest(request.handle, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
-                !WinHttpReceiveResponse(request.handle, nullptr) ||
-                !WinHttpQueryHeaders(request.handle, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &status, &size,
-                                     WINHTTP_NO_HEADER_INDEX) ||
-                status != 200)
-                return false;
-            std::vector<char> data(65536);
-            for (;;)
-            {
-                DWORD got = 0;
-                if (!WinHttpReadData(request.handle, data.data(), static_cast<DWORD>(data.size()), &got))
-                    return false;
-                if (got == 0)
-                    return true;
-                if (!part(data.data(), got))
-                    return false;
-            }
-        }
-
-        bool unpack(const fs::path &file, const fs::path &folder)
-        {
-            // Windows' own tar reads zip files.
-            wchar_t system[MAX_PATH] = L"";
-            GetSystemDirectoryW(system, MAX_PATH);
-            const fs::path tar = fs::path(system) / "tar.exe";
-            std::wstring line = L"\"" + tar.native() + L"\" -xf \"" + file.native() + L"\" -C \"" + folder.native() + L"\"";
-            STARTUPINFOW startup{};
-            startup.cb = sizeof(startup);
-            PROCESS_INFORMATION process{};
-            if (!CreateProcessW(tar.c_str(), line.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &startup, &process))
-                return false;
-            WaitForSingleObject(process.hProcess, INFINITE);
-            DWORD code = 1;
-            GetExitCodeProcess(process.hProcess, &code);
-            CloseHandle(process.hThread);
-            CloseHandle(process.hProcess);
-            return code == 0;
-        }
+        // kuzo.exe has no internet code on Windows: with it, some virus
+        // scanners report the program as adware. The player's browser gets
+        // new versions and RTX Remix instead.
+        constexpr bool kOnline = false;
+        bool get(const std::string &, const std::atomic<bool> &, const Part &) { return false; }
+        bool unpack(const fs::path &file, const fs::path &folder) { return unzip(file, folder); }
 #elif defined(PS2X_X11)
+        constexpr bool kOnline = true;
         // Runs a program; with `part`, that gets what it writes.
         bool run(const std::vector<std::string> &words, const std::atomic<bool> *stop, const Part &part)
         {
@@ -393,6 +328,7 @@ namespace ps2x::update
             return run({"tar", "-xf", file.string(), "-C", folder.string()}, nullptr, {});
         }
 #else
+        constexpr bool kOnline = false;
         bool get(const std::string &, const std::atomic<bool> &, const Part &) { return false; }
         bool unpack(const fs::path &, const fs::path &) { return false; }
 #endif
@@ -543,7 +479,7 @@ namespace ps2x::update
         std::atomic<State> state{State::Off};
         std::atomic<uint64_t> got{0};
         Release release;
-        fs::path remixFolder;
+        fs::path remixZip, remixFolder;
         std::string error;
 
         void begin(State first, void (Work::*job)())
@@ -619,33 +555,26 @@ namespace ps2x::update
             return false;
         }
 
-        void fetchRemix()
+        void unpackRemix()
         {
-            const Release wanted = release; // only ever this one
             fs::path work = remixFolder;
             work += "-new";
             std::error_code error;
             fs::remove_all(work, error);
+            if (fs::file_size(remixZip, error) != kRemixSize || error || sha256(remixZip) != kRemixSum)
+                return fail("That isn't RTX Remix 1.5.2, or the download is damaged. Kuzo needs remix-1.5.2-release.zip.");
             fs::create_directories(work / "files", error);
-            // The download and what is in it are there together for a while.
-            if (const fs::space_info space = fs::space(work, error); !error && space.available < 1'000'000'000u)
+            if (const fs::space_info space = fs::space(work, error); !error && space.available < 700'000'000u)
             {
                 fs::remove_all(work, error);
-                return fail("RTX Remix needs 1 GB of free space to install, and half of that afterwards.");
+                return fail("RTX Remix needs 700 MB of free space to install.");
             }
             std::string problem;
-            if (!download(wanted, work / "remix.zip", State::Off, "Kuzo can't write to " + work.string() + "."))
-            {
-                fs::remove_all(work, error);
-                return;
-            }
-            if (sha256(work / "remix.zip") != wanted.sha256)
-                problem = "The download is damaged. Try again.";
-            else if (!unpack(work / "remix.zip", work / "files") || !fs::is_regular_file(work / "files" / ".trex" / "d3d9.dll", error))
+            if (!unzip(remixZip, work / "files") || !fs::is_regular_file(work / "files" / ".trex" / "d3d9.dll", error))
                 problem = "RTX Remix can't be unpacked.";
             else
             {
-                std::ofstream(work / "files" / "installed.txt") << wanted.version << "\n" << wanted.url << "\n";
+                std::ofstream(work / "files" / "installed.txt") << "1.5.2\n" << kRemix << "\n";
                 fs::remove_all(remixFolder, error);
                 fs::rename(work / "files", remixFolder, error);
                 if (error)
@@ -713,7 +642,9 @@ namespace ps2x::update
     {
         // Another launcher that started Kuzo also updates it.
         const char *launched = std::getenv("RECOMPLAUNCHER");
-        if (!currentVersion().empty() && !(launched && launched[0] == '1'))
+        if (!kOnline)
+            clearOld(ps2x::host::programFolder()); // of the last update by 0.4.0 or older
+        else if (!currentVersion().empty() && !(launched && launched[0] == '1'))
             m->begin(State::Checking, &Work::look);
     }
 
@@ -723,17 +654,17 @@ namespace ps2x::update
             m->begin(State::Downloading, &Work::fetch);
     }
 
-    void Updater::installRemix(const std::filesystem::path &folder)
+    void Updater::installRemix(const std::filesystem::path &zip, const std::filesystem::path &folder)
     {
         if (const State now = m->state; now != State::Off && now != State::Failed)
             return;
-        {
-            std::lock_guard lock(m->mutex);
-            m->release = {"1.5.2", "https://github.com/NVIDIAGameWorks/rtx-remix/releases/tag/remix-1.5.2", kRemix, kRemixSum, kRemixSize};
-            m->remixFolder = folder;
-        }
-        m->begin(State::Downloading, &Work::fetchRemix);
+        m->remixZip = zip;
+        m->remixFolder = folder;
+        m->begin(State::Installing, &Work::unpackRemix);
     }
+
+    const char *remixAddress() { return kRemix; }
+    bool online() { return kOnline; }
 
     void Updater::cancel()
     {
@@ -770,20 +701,8 @@ namespace ps2x::update
 
     bool restart(const std::filesystem::path &data)
     {
+#if defined(PS2X_X11)
         const fs::path program = ps2x::host::programFolder() / kProgram;
-#if defined(_WIN32)
-        std::wstring line = L"\"" + program.native() + L"\" --data \"" + data.native() + L"\"";
-        SetEnvironmentVariableW(L"PS2X_UPDATE_FROM", nullptr);
-        STARTUPINFOW startup{};
-        startup.cb = sizeof(startup);
-        PROCESS_INFORMATION process{};
-        if (!CreateProcessW(program.c_str(), line.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &startup, &process))
-            return false;
-        AllowSetForegroundWindow(process.dwProcessId);
-        CloseHandle(process.hThread);
-        CloseHandle(process.hProcess);
-        return true;
-#elif defined(PS2X_X11)
         ::unsetenv("PS2X_UPDATE_FROM");
         const std::string path = program.string(), folder = data.string();
         ::execl(path.c_str(), path.c_str(), "--data", folder.c_str(), static_cast<char *>(nullptr));
@@ -796,7 +715,7 @@ namespace ps2x::update
 
     void openPage(const std::string &url)
     {
-        if (url.rfind(kFiles, 0) != 0)
+        if (url.rfind(kFiles, 0) != 0 && url != kRemix)
             return;
 #if defined(_WIN32)
         const std::wstring wide(url.begin(), url.end());

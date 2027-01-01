@@ -160,7 +160,17 @@ namespace
         using ps2x::update::State;
         const State state = updater.state();
         const ps2x::update::Release release = updater.release();
-        if (state == State::Current)
+        if (!ps2x::update::online())
+        {
+            const std::string version = ps2x::update::currentVersion();
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextDisabled("Version %s", version.empty() ? "from source" : version.c_str());
+            ImGui::SameLine(0, 14.0f * scale);
+            if (ImGui::Button("Look for a new version"))
+                ps2x::update::openPage(ps2x::update::kLatestPage);
+            ImGui::SetItemTooltip("Opens Kuzo's download page in your browser. Saves and settings stay when you unpack a new version.");
+        }
+        else if (state == State::Current)
             ImGui::TextDisabled("Version %s, the newest", ps2x::update::currentVersion().c_str());
         else if (state == State::Downloading || state == State::Installing)
         {
@@ -252,11 +262,11 @@ bool ps2x::launch::showWindow(Game &game, bool playNow)
 
     static const char *test = std::getenv("PS2X_TEST_LAUNCHER"); // "home" or "settings": writes a picture and closes
     bool settings = test && std::string(test) == "settings";
-    bool play = false, quit = false, focusPlay = true;
+    bool play = false, quit = false, focusPlay = true, showDisplay = false;
     int frames = 0;
     ps2x::dualsense::start(); // so the Controls tab can tell whether it is there
     ps2x::update::Updater updater;
-    if (!playNow && ps2x::settings::get().checkUpdates)
+    if (!playNow && (ps2x::settings::get().checkUpdates || !ps2x::update::online()))
         updater.check();
     Build build;
     bool built = false;
@@ -309,7 +319,14 @@ bool ps2x::launch::showWindow(Game &game, bool playNow)
             const FilePathList files = LoadDroppedFiles();
             const std::string first = files.count > 0 ? files.paths[0] : "";
             UnloadDroppedFiles(files);
-            pick(std::filesystem::path(std::u8string(first.begin(), first.end())));
+            const std::filesystem::path dropped(std::u8string(first.begin(), first.end()));
+            if (PS2OptionsMenu::installFile(dropped))
+            {
+                settings = true;
+                showDisplay = true;
+            }
+            else
+                pick(dropped);
         }
 
         if (updater.state() == ps2x::update::State::Ready)
@@ -346,7 +363,7 @@ bool ps2x::launch::showWindow(Game &game, bool playNow)
             ImGui::BeginChild("tabs", ImVec2(0, bottom - ImGui::GetCursorPosY() - back - 10.0f * scale));
             ImGui::PushTextWrapPos(0.0f);
             ImGui::PushItemWidth(250.0f * scale);
-            PS2OptionsMenu::drawTabs(ImGui::GetContentRegionAvail().x);
+            PS2OptionsMenu::drawTabs(ImGui::GetContentRegionAvail().x, std::exchange(showDisplay, false));
             ImGui::PopItemWidth();
             ImGui::PopTextWrapPos();
             ImGui::EndChild();

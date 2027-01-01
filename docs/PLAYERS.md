@@ -36,14 +36,17 @@ settings of the game.
 - The same, with the trackpad as a real analog stick: set the right trackpad to Joystick (right stick), and the
   right stick to Mouse. In Kuzo, set Right stick to "Sweeps the targeter" and Mouse to "Turns the camera".
 
-When there is a new version, the launcher says so, and Update installs it. To see whether there is one
-it asks GitHub when it opens; you can turn that off in Settings, under Game.
+New versions: on Windows, "Look for a new version" in the launcher opens the download page in your browser. Close
+Kuzo and unpack the new version over the old one; saves and settings stay. Kuzo itself doesn't go online on
+Windows. On Linux the launcher asks GitHub when it opens, says when there is a new version, and Update installs
+it; you can turn that off in Settings, under Game.
 
 For more depth, turn on ambient occlusion and bump maps in Settings, under Display. They keep the game's
 painted look, and work without ray tracing.
 
 Ray tracing (Windows, experimental): in Settings, under Display, "Get ray tracing" downloads NVIDIA's RTX
-Remix (232 MB, 1 GB of free space while it installs). It needs a graphics card with ray tracing and a
+Remix in your browser (232 MB). Drop the zip on the launcher's window and Kuzo installs it (700 MB of free space
+while it does). It needs a graphics card with ray tracing and a
 current driver. The first start takes a while longer. Alt+X opens Remix's own menu, for quality and DLSS.
 The game shows only what is in view, so shadows and light from things behind the camera can be missing.
 

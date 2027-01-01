@@ -48,8 +48,8 @@ and the newest file from the `logs` folder.
   the touchpad as a targeter; on Linux it only rumbles so far. Button pictures in the game follow the controller you're holding.
 - **Ray tracing**, if you want it: with NVIDIA's [RTX Remix](https://github.com/NVIDIAGameWorks/rtx-remix) the
   levels are lit by path tracing. It's experimental, for Windows and graphics cards with ray tracing, and a
-  separate download that the settings offer.
-- **Updates** from the launcher, when there is a new version.
+  separate download from NVIDIA.
+- **Updates:** on Linux the launcher installs new versions; on Windows it has a button for the download page.
 - **Sound** from the game's own sound driver, running on an emulated PlayStation 2 sound chip.
 - **Keyboard and mouse**, full screen, screenshots, pausing when you switch windows, and skipping
   logos and movies.
@@ -100,7 +100,7 @@ cmake --build out/build -j
 out/build/ps2xRuntime/ps2EntryRunner
 ```
 
-`python tools/package.py 0.4.0` packs it as a release, with Clang in it. Releases are made by
+`python tools/package.py 0.4.1` packs it as a release, with Clang in it. Releases are made by
 [GitHub Actions](.github/workflows/release.yml) from a tag.
 
 What happens on the first Play: `ps2_recomp` turns the disc's program into C++, Clang compiles that, and

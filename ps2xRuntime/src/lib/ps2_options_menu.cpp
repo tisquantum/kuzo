@@ -358,11 +358,17 @@ namespace
     }
 
 #if defined(_WIN32)
+    ps2x::update::Updater &remixInstaller()
+    {
+        static ps2x::update::Updater remix;
+        return remix;
+    }
+
     // The switch, or the download it needs first.
     bool drawRayTracing(ps2x::settings::Values &values)
     {
         using ps2x::update::State;
-        static ps2x::update::Updater remix;
+        ps2x::update::Updater &remix = remixInstaller();
         bool changed = false;
         const State state = remix.state();
         if (ps2x::remix::installed())
@@ -374,24 +380,16 @@ namespace
             else
                 ImGui::TextDisabled("Experimental. Needs a graphics card with ray tracing. Alt+X opens Remix's own menu.");
         }
-        else if (state == State::Downloading || state == State::Installing)
-        {
-            ImGui::ProgressBar(state == State::Downloading ? remix.progress() : 1.0f, ImVec2(ImGui::CalcItemWidth(), 0),
-                               state == State::Downloading ? "Getting RTX Remix" : "Installing RTX Remix");
-            ImGui::SameLine();
-            ImGui::BeginDisabled(state == State::Installing);
-            if (ImGui::Button("Cancel##remix"))
-                remix.cancel();
-            ImGui::EndDisabled();
-        }
+        else if (state == State::Installing)
+            ImGui::TextUnformatted("Installing RTX Remix...");
         else
         {
-            if (ImGui::Button(state == State::Failed ? "Try again##remix" : "Get ray tracing (RTX Remix)..."))
-                remix.installRemix(ps2x::remix::runtimeFolder());
+            if (ImGui::Button("Get ray tracing (RTX Remix)..."))
+                ps2x::update::openPage(ps2x::update::remixAddress());
             if (state == State::Failed)
                 ImGui::TextWrapped("%s", remix.error().c_str());
-            else
-                ImGui::TextDisabled("Experimental, for graphics cards with ray tracing. Downloads 232 MB from NVIDIA.");
+            ImGui::TextDisabled("Experimental, for graphics cards with ray tracing. Your browser gets a zip");
+            ImGui::TextDisabled("from NVIDIA (232 MB). Then drop it on Kuzo's launcher window.");
         }
         return changed;
     }
@@ -400,7 +398,20 @@ namespace
 
 void PS2OptionsMenu::cancelCapture() { endWait(); }
 
-void PS2OptionsMenu::drawTabs(float width)
+bool PS2OptionsMenu::installFile(const std::filesystem::path &file)
+{
+#if defined(_WIN32)
+    if (file.extension() == ".zip" && !ps2x::remix::installed())
+    {
+        remixInstaller().installRemix(file, ps2x::remix::runtimeFolder());
+        return true;
+    }
+#endif
+    (void)file;
+    return false;
+}
+
+void PS2OptionsMenu::drawTabs(float width, bool display)
 {
     ps2x::settings::Values values = ps2x::settings::get();
     bool changed = false;
@@ -409,7 +420,7 @@ void PS2OptionsMenu::drawTabs(float width)
 
         static const bool testTabs = std::getenv("PS2X_TEST_TAB") != nullptr;
         static const int testTab = testTabs ? std::atoi(std::getenv("PS2X_TEST_TAB")) : -1;
-        auto tab = [](int index) { return index == testTab ? ImGuiTabItemFlags_SetSelected : 0; };
+        auto tab = [display](int index) { return index == testTab || (display && index == 0) ? ImGuiTabItemFlags_SetSelected : 0; };
         ImGui::BeginTabBar("tabs");
         if (ImGui::BeginTabItem("Display", nullptr, tab(0)))
         {
@@ -513,7 +524,8 @@ void PS2OptionsMenu::drawTabs(float width)
             changed |= ImGui::Checkbox("Skip story movies before levels", &values.skipLevelMovies);
             changed |= ImGui::Checkbox("Pause while this menu is open", &values.pauseInMenu);
             changed |= ImGui::Checkbox("Pause when another window is in front", &values.pauseUnfocused);
-            changed |= ImGui::Checkbox("Look for new versions when the launcher opens", &values.checkUpdates);
+            if (ps2x::update::online())
+                changed |= ImGui::Checkbox("Look for new versions when the launcher opens", &values.checkUpdates);
             ImGui::TextDisabled("F12 saves a screenshot at the internal resolution in the screenshots folder.");
             ImGui::EndTabItem();
         }

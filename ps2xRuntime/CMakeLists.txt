@@ -393,6 +393,7 @@ add_library(ps2_runtime STATIC
     src/lib/ps2_prompts.cpp
     src/lib/ps2_disc.cpp
     src/lib/ps2_launch.cpp
+    src/lib/ps2_unzip.cpp
     src/lib/ps2_update.cpp
     src/lib/ps2_game_build.cpp
     src/lib/ps2_screenshot.cpp
