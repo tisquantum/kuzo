@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <optional>
 #include <span>
 #include <string>
@@ -46,7 +47,17 @@ namespace ps2x::iop::detail
 
         [[nodiscard]] uint8_t read8(uint32_t address) const;
         [[nodiscard]] uint16_t read16(uint32_t address) const;
-        [[nodiscard]] uint32_t read32(uint32_t address) const;
+        [[nodiscard]] uint32_t read32(uint32_t address) const
+        {
+            const uint32_t phys = physicalAddress(address);
+            if ((phys & 3u) == 0u && phys < RamSize)
+            {
+                uint32_t value;
+                std::memcpy(&value, m_ram.data() + phys, sizeof(value));
+                return value;
+            }
+            return read32Slow(address);
+        }
         void write8(uint32_t address, uint8_t value);
         void write16(uint32_t address, uint16_t value);
         void write32(uint32_t address, uint32_t value);
@@ -75,15 +86,17 @@ namespace ps2x::iop::detail
         void setInterruptMask(uint32_t value) noexcept { m_interruptMask = value; }
         void setInterruptControl(uint32_t value) noexcept { m_interruptControl = value & 1u; }
 
+        [[nodiscard]] bool hasDmaStart() const noexcept { return m_dmaStart.has_value(); }
         [[nodiscard]] std::optional<DmaStart> takeDmaStart() noexcept;
         [[nodiscard]] static constexpr int soundDmaIrq(uint32_t core) noexcept { return core == 0u ? 0x24 : 0x28; }
         [[nodiscard]] IopSpu2 &spu2() noexcept { return m_spu2; }
         [[nodiscard]] const IopSpu2 &spu2() const noexcept { return m_spu2; }
         [[nodiscard]] std::span<const uint8_t> ram() const noexcept { return m_ram; }
 
-        [[nodiscard]] static uint32_t physicalAddress(uint32_t address) noexcept;
+        [[nodiscard]] static constexpr uint32_t physicalAddress(uint32_t address) noexcept { return address & 0x1FFFFFFFu; }
 
     private:
+        [[nodiscard]] uint32_t read32Slow(uint32_t address) const;
         [[nodiscard]] uint32_t readHardware32(uint32_t address) const;
         void writeHardware32(uint32_t address, uint32_t value);
         void startSoundDma(uint32_t core, uint32_t control);

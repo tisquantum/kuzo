@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <bit>
 #include <chrono>
+#include <deque>
 #include <immintrin.h>
 #include <fstream>
 #include <vector>
@@ -630,14 +631,18 @@ VU1Interpreter::VU1Interpreter(Unit unit)
 
 void VU1Interpreter::resetScheduler()
 {
-    m_flagPipeline = {};
-    m_fdiv = {};
-    m_efu = {};
-    m_storePipeline = {};
-    m_vfWritePipeline = {};
-    m_viWritePipeline = {};
-    m_accWritePipeline = {};
-    m_nextCommitCycle = UINT64_MAX;
+    // A program that ran to its end leaves nothing in them.
+    if (m_nextCommitCycle != UINT64_MAX || m_fdiv.valid)
+    {
+        m_flagPipeline = {};
+        m_fdiv = {};
+        m_efu = {};
+        m_storePipeline = {};
+        m_vfWritePipeline = {};
+        m_viWritePipeline = {};
+        m_accWritePipeline = {};
+        m_nextCommitCycle = UINT64_MAX;
+    }
     // The 64 KB packet buffer is refilled before it is read. Clearing it here
     // was a 64 KB memset for every microprogram start.
     m_xgkick.sourceAddress = 0;
@@ -1461,6 +1466,100 @@ void VU1Interpreter::commitReadyPipelines()
     m_nextCommitCycle = next;
 }
 
+namespace
+{
+    // PATH1 copies a packet two cycles per quadword while the program goes on,
+    // and Kri has a program that stores into a packet on its way, so that is
+    // kept. Most kicks are followed by nothing but the end of the program
+    // though: those packets go out whole, which cannot change a byte of them.
+    // PS2X_VU1_KICK=0 copies every packet slowly; =verify does too, and
+    // compares those that would have gone out whole.
+    enum class Kick : uint8_t
+    {
+        Slow,
+        Whole,
+        Verify,
+    };
+    Kick kickMode()
+    {
+        static const Kick mode = []
+        {
+            const char *value = std::getenv("PS2X_VU1_KICK");
+            return !value ? Kick::Whole : value[0] == '0' ? Kick::Slow : value[0] == 'v' ? Kick::Verify : Kick::Whole;
+        }();
+        return mode;
+    }
+
+    struct KickCheck
+    {
+        uint32_t source = 0u;
+        std::vector<uint8_t> memory;
+    };
+    thread_local std::deque<KickCheck> t_kickChecks;
+}
+
+// True when a program at pc has nothing left but NOPs, constants and more kicks.
+bool VU1Interpreter::onlyEndFollows(uint32_t pc)
+{
+    const uint8_t *code = m_activeMemory ? m_activeMemory->getVU1Code() : nullptr;
+    if (!code)
+        return false;
+    const uint64_t generation = m_activeMemory->getVU1CodeGeneration();
+    if (m_endFollowsGeneration != generation)
+    {
+        m_endFollowsGeneration = generation;
+        m_endFollows.fill(0u);
+    }
+    pc &= microAddressMask();
+    uint8_t &known = m_endFollows[pc / 8u];
+    if (known != 0u)
+        return known == 1u;
+    known = 2u;
+    bool last = false;
+    for (uint32_t pair = 0u; pair < 16u && pc + 8u <= PS2_VU1_CODE_SIZE; ++pair, pc += 8u)
+    {
+        static constexpr uint32_t kNopUpper = 0x000002FFu, kNopLower = 0x8000033Cu, kEnd = 0x40000000u;
+        uint32_t words[2];
+        std::memcpy(words, code + pc, sizeof(words));
+        const bool nop = words[0] == kNopLower;
+        const bool kick = (words[0] & 0xFE0007FFu) == 0x800006FCu;
+        const bool constant = (words[0] >> 25) == 0x08u || (words[0] >> 25) == 0x09u; // IADDIU, ISUBIU
+        if ((words[1] & ~kEnd) != kNopUpper || !(nop || kick || constant))
+            return false;
+        if (last)
+        {
+            known = 1u;
+            return true;
+        }
+        last = (words[1] & kEnd) != 0u;
+    }
+    return false;
+}
+
+bool VU1Interpreter::sendNativeKick(void *context, uint32_t cycles, uint32_t kickAddr, uint32_t kickAt)
+{
+    NativeKickSync *sync = static_cast<NativeKickSync *>(context);
+    VU1Interpreter *self = sync->self;
+    if (!self->onlyEndFollows(self->m_state.pc))
+        return false;
+    if (kickMode() == Kick::Verify)
+    {
+        t_kickChecks.push_back({(kickAddr * 16u) % self->m_activeVuDataSize,
+                                std::vector<uint8_t>(self->m_activeVuData, self->m_activeVuData + self->m_activeVuDataSize)});
+        return false;
+    }
+    if (self->m_xgkick.active) // one the interpreter began
+        return false;
+    self->startXgkick(kickAddr);
+    self->m_xgkick.cycleCredit = 0x7FFFFFFFu;
+    self->drainXgkick();
+    sync->startedHere = true;
+    sync->kickAt = kickAt;
+    sync->kickAddr = kickAddr;
+    sync->synced = cycles;
+    return !self->m_xgkick.active;
+}
+
 uint32_t VU1Interpreter::syncNativeKick(void *context, uint32_t cycles, uint32_t kickAddr, uint32_t kickAt)
 {
     NativeKickSync *sync = static_cast<NativeKickSync *>(context);
@@ -1622,6 +1721,24 @@ void VU1Interpreter::finishXgkick()
     if (!m_xgkick.active)
         return;
 
+    if (kickMode() == Kick::Verify && m_unit == Unit::VU1)
+    {
+        static uint64_t s_checked = 0u, s_changed = 0u;
+        while (!t_kickChecks.empty() && t_kickChecks.front().source != m_xgkick.sourceAddress)
+            t_kickChecks.pop_front(); // never sent
+        if (!t_kickChecks.empty())
+        {
+            const KickCheck &check = t_kickChecks.front();
+            bool same = true;
+            for (uint32_t at = 0u; at < m_xgkick.totalBytes && same; at += 16u)
+                same = std::memcmp(m_xgkick.packet.data() + at, check.memory.data() + (check.source + at) % check.memory.size(), 16u) == 0;
+            t_kickChecks.pop_front();
+            s_changed += same ? 0u : 1u;
+            if ((++s_checked % 100000u) == 0u)
+                std::fprintf(stderr, "[vu1:kick] %llu packets compared, %llu changed on their way\n",
+                             static_cast<unsigned long long>(s_checked), static_cast<unsigned long long>(s_changed));
+        }
+    }
     if (m_activeMemory)
         m_activeMemory->submitGifPacket(GifPathId::Path1, m_xgkick.packet.data(), m_xgkick.totalBytes);
     else if (m_activeGs)
@@ -2387,6 +2504,26 @@ void VU1Interpreter::execute(uint8_t *vuCode, uint32_t codeSize,
     checkNativeProgram(vuData);
 }
 
+// Games end a list with a program that does nothing (NOP[E] and a NOP), and
+// Kri does so several hundred times per frame. Only the PC and time move.
+bool VU1Interpreter::runEmptyProgram(const uint8_t *vuCode, uint32_t codeSize)
+{
+    static constexpr uint32_t kNopUpper = 0x000002FFu, kNopLower = 0x8000033Cu, kEnd = 0x40000000u;
+    const uint32_t pc = m_state.pc & microAddressMask();
+    if (m_unit != Unit::VU1 || pc + 16u >= codeSize || m_state.ebit || m_state.haltAfterDelaySlot ||
+        m_nextCommitCycle != UINT64_MAX || m_fdiv.valid || m_xgkick.active)
+        return false;
+    uint32_t words[4];
+    std::memcpy(words, vuCode + pc, sizeof(words));
+    if (words[0] != kNopLower || words[1] != (kNopUpper | kEnd) || words[2] != kNopLower || words[3] != kNopUpper)
+        return false;
+    m_state.pc = pc + 16u;
+    m_cycle += 2u;
+    m_state.cycles = m_cycle;
+    m_viBranchBackupValid = false;
+    return true;
+}
+
 void VU1Interpreter::resume(uint8_t *vuCode, uint32_t codeSize,
                             uint8_t *vuData, uint32_t dataSize,
                             GS &gs, PS2Memory *memory,
@@ -2396,6 +2533,8 @@ void VU1Interpreter::resume(uint8_t *vuCode, uint32_t codeSize,
     m_state.itop = itop;
     m_state.stoppedByD = false;
     m_state.stoppedByT = false;
+    if (!m_state.branchPending && runEmptyProgram(vuCode, codeSize))
+        return;
     if (!m_state.branchPending)
     {
         // MSCNT starts the next program at TPC (Kri's world strips: 0x298).
@@ -2524,6 +2663,8 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
             pending.xgkickActive = m_xgkick.active;
             pending.syncXgkick = syncNativeKick;
             pending.kickContext = &kickSync;
+            if (m_unit == Unit::VU1 && kickMode() != Kick::Slow)
+                pending.kicked = sendNativeKick;
             pending.branchBackupReg = m_viBranchBackupValid ? m_viBranchBackupReg : 0u;
             if (m_nextCommitCycle != UINT64_MAX)
             {

@@ -24,7 +24,7 @@ const float kRadius = 1.6; // about half as tall as Rau
 
 float distanceAt(vec2 at) { // in the game's pixels
     ivec2 size = textureSize(gDepth, 0);
-    float z = texelFetch(gDepth, clamp(ivec2(at * float(pc.scale)), ivec2(0), size - 1), 0).x * 16777215.0;
+    float z = texelFetch(gDepth, clamp(ivec2(at * float(pc.scale)), ivec2(0), size - 1), 0).x * 65535.0;
     float above = z - pc.depth.x;
     return above > 0.2 ? min(pc.depth.y / above, kFar) : kFar;
 }

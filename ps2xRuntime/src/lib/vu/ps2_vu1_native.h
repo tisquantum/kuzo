@@ -130,6 +130,9 @@ struct VuPendingState
     // the kick was already active. Returns the cycles PATH1 still needs, or 0
     // when the copy has finished.
     uint32_t (*syncXgkick)(void *kickContext, uint32_t cycles, uint32_t kickAddr, uint32_t kickAt) = nullptr;
+    // Right after a block with an XGKICK ran: sends the packet whole. True when
+    // that is done, and PATH1 is idle again.
+    bool (*kicked)(void *context, uint32_t cycles, uint32_t kickAddr, uint32_t kickAt) = nullptr;
     void *kickContext = nullptr;
     // VI whose old value the next branch must read (interpreter backup), or 0.
     uint8_t branchBackupReg = 0u;

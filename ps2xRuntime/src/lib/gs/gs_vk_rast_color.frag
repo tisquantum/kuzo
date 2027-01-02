@@ -5,12 +5,8 @@ layout(pixel_interlock_ordered) in;
 #ifdef GS_EARLY
 layout(early_fragment_tests) in;
 #endif
-struct GsCb {
-    vec4 pos0, pos1, pos2;
-    vec4 col0, col1, col2;
-    vec4 stq0, stq1, stq2;
-    vec4 zf0, zf1, zf2;
-    uvec4 box;
+// One state for the whole batch: read once per wave, not per pixel.
+layout(std140, set = 0, binding = 0) uniform GsState {
     uint targetW, targetH, texW, texH;
     uint wrapU, wrapV, minU, maxU;
     uint minV, maxV, tfx, tcc;
@@ -21,10 +17,8 @@ struct GsCb {
     uint datm, bilinear, fst, ct24;
     uint fbmsk, fogR, fogG, fogB;
     uint tme, sprite, iip, padMode;
-    uint tail[36];
-};
-layout(std430, set = 0, binding = 0) readonly buffer GsPrims { GsCb prims[]; };
-#define GS prims[vPrim]
+    uint scale, bump;
+} GS;
 #define targetW GS.targetW
 #define targetH GS.targetH
 #define texW GS.texW
@@ -63,7 +57,7 @@ layout(std430, set = 0, binding = 0) readonly buffer GsPrims { GsCb prims[]; };
 #define fogB GS.fogB
 #define tme GS.tme
 // Internal resolution: gl_FragCoord is in target pixels times this.
-#define gsScale max(GS.tail[0], 1u)
+#define gsScale max(GS.scale, 1u)
 // coherent: the interlock orders overlapping fragments, but without it a
 // store from one invocation need not be visible to the next one's load
 // (different SM caches), which left random stale colour/depth pixels.
@@ -72,7 +66,6 @@ layout(set = 0, binding = 2) uniform usampler2D gTex;
 layout(location = 0) noperspective in vec4 vColor;
 layout(location = 1) noperspective in vec4 vStq;
 layout(location = 2) noperspective in vec2 vZf;
-layout(location = 3) flat in uint vPrim;
 layout(location = 0) out vec4 outColor;
 
 int wrapCoord(int c, int size, uint mode, uint rmin, uint rmax) {
@@ -152,7 +145,7 @@ void main() {
         // tcc above 1: alpha from TEXA, see gs_vk_rast.frag.
         uint ta = tcc > 1u ? ((tcc & 0x10000u) != 0u && (tr | tg | tb) == 0u ? 0u : (tcc >> 8) & 255u)
                            : tcc != 0u ? texel.w : a;
-        if (GS.tail[1] != 0u) {
+        if (GS.bump != 0u) {
             vec2 uv = vec2(su, sv);
             float shade = bumpShade(uv, dFdx(uv), dFdy(uv), texel);
             tr = uint(clamp(float(tr) * shade + 0.5, 0.0, 255.0));
@@ -191,11 +184,9 @@ void main() {
     uint z = uint(clamp(vZf.x + 0.5, 0.0, 16777215.0));
     beginInvocationInterlockARB();
     uvec4 dest = inside ? imageLoad(gTarget, xy) : uvec4(0);
-#ifndef GS_EARLY
     const bool depthFail = ztest == 2u && z < dest.y || ztest == 3u && z <= dest.y;
     if (ztest == 0u || depthFail)
         pass = false;
-#endif
     if (pass) {
         dest.x = r | (g << 8) | (b << 16) | (a << 24);
         if (zwrite != 0u)

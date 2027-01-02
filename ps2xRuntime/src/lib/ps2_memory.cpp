@@ -32,6 +32,13 @@ namespace
     thread_local bool t_batchGsPackets = false;
     thread_local std::vector<GifArbiterPacket> t_gsLocal;
     constexpr size_t kGsLocalFlush = 256u;
+    // Many packets in one buffer: a length in 16 bytes, then the packet. A frame
+    // has thousands of small ones, and a vector for each was slow to hand over.
+    constexpr GifPathId kGsPackedPath = static_cast<GifPathId>(0xFEu);
+    constexpr size_t kGsPackedBytes = 64u * 1024u;
+    thread_local size_t t_gsPacked = 0u; // packets in t_gsLocal that came this way
+    std::mutex g_gsPackedMutex;
+    std::vector<std::vector<uint8_t>> g_gsPackedFree; // used buffers, kept apart from the small ones
     std::function<void(std::vector<GifArbiterPacket> &&)> g_gsStagePush;
 
     // VIF1 -> VU1 stage (see ps2_vu1_stage.h). PS2X_VU_THREAD=0 keeps VU1 on
@@ -1011,9 +1018,11 @@ bool PS2Memory::queueGifPacket(const uint8_t *data, uint32_t sizeBytes)
 // means the caller applies it now (sync transfers, idle workers, CSR...).
 bool PS2Memory::queueGsPrivWrite(uint32_t address, uint32_t size, uint64_t value)
 {
+    if (!isGsPrivReg(address)) // most writes
+        return false;
     if (!m_xferAsync || !gsPipelineEnabled() || t_onTransferWorker || !m_gifArbiter)
         return false;
-    if (!isGsPrivReg(address) || ((address - PS2_GS_PRIV_REG_BASE) & ~0x7u) >= kGsCsrRegOffset ||
+    if (((address - PS2_GS_PRIV_REG_BASE) & ~0x7u) >= kGsCsrRegOffset ||
         gsRegPtr(gs_regs, address) == nullptr)
         return false;
     bool waitForGs = false;
@@ -2285,7 +2294,8 @@ void PS2Memory::processPendingTransfers()
                         }
                         {
                             std::lock_guard<std::mutex> lock(m_xferMutex);
-                            m_xferOutstanding.fetch_sub(1u, std::memory_order_acq_rel);
+                            if (m_xferOutstanding.fetch_sub(1u, std::memory_order_acq_rel) != 1u)
+                                return; // nobody waits for less than all of it
                         }
                         m_xferIdle.notify_all();
                     };
@@ -2754,7 +2764,8 @@ void PS2Memory::transferWorkerLoop()
         }
         {
             std::lock_guard<std::mutex> lock(m_xferMutex);
-            m_xferOutstanding.fetch_sub(1u, std::memory_order_acq_rel);
+            if (m_xferOutstanding.fetch_sub(1u, std::memory_order_acq_rel) != 1u)
+                continue;
         }
         m_xferIdle.notify_all();
     }
@@ -2775,10 +2786,25 @@ void PS2Memory::gsStageLoop()
             batch = std::move(m_gsStageJobs.front());
             m_gsStageJobs.pop_front();
         }
+        bool frameEnded = false;
         try
         {
-            for (const GifArbiterPacket &packet : batch)
+            for (GifArbiterPacket &packet : batch)
             {
+                if (packet.pathId == kGsPackedPath)
+                {
+                    for (size_t at = 0u; at < packet.data.size();)
+                    {
+                        uint32_t size = 0u;
+                        std::memcpy(&size, packet.data.data() + at, sizeof(size));
+                        m_gifArbiter->process(packet.data.data() + at + 16u, size);
+                        at += 16u + ((size + 15u) & ~15u);
+                    }
+                    std::lock_guard<std::mutex> lock(g_gsPackedMutex);
+                    if (g_gsPackedFree.size() < 64u)
+                        g_gsPackedFree.push_back(std::move(packet.data));
+                    continue;
+                }
                 if (packet.pathId == kGsPrivWritePath)
                 {
                     GsPrivWrite write{};
@@ -2788,6 +2814,7 @@ void PS2Memory::gsStageLoop()
                     {
                         ps2x::remix::frameDrawn(g_framesApplied.load(std::memory_order_relaxed));
                         g_framesApplied.fetch_add(1u, std::memory_order_release);
+                        frameEnded = true;
                     }
                     continue;
                 }
@@ -2800,11 +2827,13 @@ void PS2Memory::gsStageLoop()
             std::cerr << "[xfer] gs stage: " << error.what() << std::endl;
         }
         GifArbiter::recycle(batch);
+        bool last = false;
         {
             std::lock_guard<std::mutex> lock(m_xferMutex);
-            m_xferOutstanding.fetch_sub(1u, std::memory_order_acq_rel);
+            last = m_xferOutstanding.fetch_sub(1u, std::memory_order_acq_rel) == 1u;
         }
-        m_xferIdle.notify_all();
+        if (last || frameEnded)
+            m_xferIdle.notify_all();
     }
 }
 
@@ -2851,6 +2880,45 @@ void PS2Memory::flushMaskedPath3Packets(bool drainImmediately)
         m_gifArbiter->drain();
 }
 
+namespace
+{
+    void packGsPacket(const uint8_t *data, uint32_t sizeBytes)
+    {
+        if (t_gsLocal.empty())
+            t_gsPacked = 0u;
+        const size_t padded = (static_cast<size_t>(sizeBytes) + 15u) & ~size_t{15u};
+        if (t_gsLocal.empty() || t_gsLocal.back().pathId != kGsPackedPath ||
+            t_gsLocal.back().data.size() + 16u + padded > kGsPackedBytes)
+        {
+            GifArbiterPacket &fresh = t_gsLocal.emplace_back();
+            fresh.pathId = kGsPackedPath;
+            {
+                std::lock_guard<std::mutex> lock(g_gsPackedMutex);
+                if (!g_gsPackedFree.empty())
+                {
+                    fresh.data = std::move(g_gsPackedFree.back());
+                    g_gsPackedFree.pop_back();
+                }
+            }
+            fresh.data.clear();
+            fresh.data.reserve(std::max(kGsPackedBytes, 16u + padded));
+        }
+        std::vector<uint8_t> &out = t_gsLocal.back().data;
+        uint8_t head[16]{};
+        std::memcpy(head, &sizeBytes, sizeof(sizeBytes));
+        out.insert(out.end(), head, head + sizeof(head));
+        out.insert(out.end(), data, data + sizeBytes);
+        if (padded != sizeBytes)
+            out.resize(out.size() + (padded - sizeBytes));
+        if (++t_gsPacked >= kGsLocalFlush || t_gsLocal.size() >= kGsLocalFlush)
+        {
+            g_gsStagePush(std::move(t_gsLocal));
+            t_gsLocal.clear();
+            t_gsPacked = 0u;
+        }
+    }
+}
+
 void PS2Memory::submitGifPacket(GifPathId pathId, const uint8_t *data, uint32_t sizeBytes, bool drainImmediately, bool path2DirectHl)
 {
     drainTransfers();
@@ -2891,6 +2959,13 @@ void PS2Memory::submitGifPacket(GifPathId pathId, const uint8_t *data, uint32_t 
             return;
         }
         flushMaskedPath3Packets(false);
+    }
+
+    // On a worker thread with nothing held back there is nothing to arbitrate.
+    if (t_batchGsPackets && drainImmediately && m_gifArbiter && m_gifArbiter->empty())
+    {
+        packGsPacket(data, sizeBytes);
+        return;
     }
 
     if (m_gifArbiter)

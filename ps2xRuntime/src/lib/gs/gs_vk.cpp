@@ -179,7 +179,8 @@ constexpr uint32_t kFlights = 8u;
 constexpr uint32_t kMaxTargets = 4u;
 constexpr uint32_t kUboSlots = 16384u;
 constexpr uint32_t kSubmitSlots = 8192u;
-constexpr uint32_t kUboStride = 512u;
+constexpr uint32_t kUboStride = 96u;    // PrimVertex[3]
+constexpr uint32_t kStateStride = 256u; // the highest offset alignment a GPU may ask for
 constexpr uint32_t kBumpPercent = 120u;
 
 struct Range
@@ -442,9 +443,21 @@ struct alignas(16) GpuCb
     uint32_t datm, linear, fst, ct24;
     uint32_t fbmsk, fogR, fogG, fogB;
     uint32_t tme, sprite, iip, padMode;
-    uint32_t tail[36]{};
+    uint32_t scale = 1u;
+    uint32_t bump = 0u; // percent, see gs_vk_bump.glsl
 };
-static_assert(sizeof(GpuCb) == 512u, "GpuCb must match the raster SSBO stride");
+// What the batch shares (GsState in the shaders) starts at targetW.
+constexpr size_t kStateBytes = 42u * sizeof(uint32_t);
+static_assert(offsetof(GpuCb, bump) + sizeof(uint32_t) - offsetof(GpuCb, targetW) == kStateBytes);
+
+// What each corner of a triangle has of its own (gs_vk_rast.vert).
+struct PrimVertex
+{
+    float x, y, s, t;
+    float q, z, fog;
+    uint32_t rgba;
+};
+static_assert(sizeof(PrimVertex) * 3u == kUboStride);
 
 struct PresentPC
 {
@@ -524,6 +537,10 @@ public:
                 vkDestroyBuffer(device, ubo, nullptr);
             if (uboMemory)
                 vkFreeMemory(device, uboMemory, nullptr);
+            if (stateBuffer)
+                vkDestroyBuffer(device, stateBuffer, nullptr);
+            if (stateMemory)
+                vkFreeMemory(device, stateMemory, nullptr);
             auto destroyUploads = [this](std::vector<UploadSlot> &slots)
             {
                 for (UploadSlot &slot : slots)
@@ -810,7 +827,7 @@ public:
                                                 VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
                                                 VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
         VkFormatProperties depthProps{};
-        vkGetPhysicalDeviceFormatProperties(physical, VK_FORMAT_D32_SFLOAT, &depthProps);
+        vkGetPhysicalDeviceFormatProperties(physical, VK_FORMAT_D16_UNORM, &depthProps);
         const VkFormatFeatureFlags depthNeed = VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
         if ((colorProps.optimalTilingFeatures & colorNeed) != colorNeed || (depthProps.optimalTilingFeatures & depthNeed) != depthNeed)
         {
@@ -872,6 +889,13 @@ public:
                           VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, ubo, uboMemory))
             return false;
         if (failed(vkMapMemory(device, uboMemory, 0, uboBytes, 0, &uboMapped), "map ubo"))
+            return false;
+        // A batch keeps its state at the index of its first triangle.
+        const VkDeviceSize stateBytes = static_cast<VkDeviceSize>(kStateStride) * kUboSlots * kFlights;
+        if (!createBuffer(stateBytes, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+                          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, stateBuffer, stateMemory))
+            return false;
+        if (failed(vkMapMemory(device, stateMemory, 0, stateBytes, 0, &stateMapped), "map state"))
             return false;
 
         const uint32_t whitePixel = 0xFFFFFFFFu;
@@ -1820,6 +1844,7 @@ private:
         uint32_t stamp = 0;
         Range blocks{};
         Image image{};
+        uint8_t lowestAlpha = 0; // of all its texels; 0 when not known
         // Copied on the GPU from a render target, as of that target's draw serial.
         const Target *copiedFrom = nullptr;
         uint64_t copiedSerial = 0;
@@ -1861,6 +1886,9 @@ private:
     VkBuffer ubo = VK_NULL_HANDLE;
     VkDeviceMemory uboMemory = VK_NULL_HANDLE;
     void *uboMapped = nullptr;
+    VkBuffer stateBuffer = VK_NULL_HANDLE;
+    VkDeviceMemory stateMemory = VK_NULL_HANDLE;
+    void *stateMapped = nullptr;
     uint32_t uboSlot = 0;
     struct DrawBatch
     {
@@ -1874,8 +1902,11 @@ private:
         uint32_t sx0 = 0, sy0 = 0, sx1 = 0, sy1 = 0;
         uint32_t first = 0;
         uint32_t count = 0;
+        bool alphaFree = false;
+        bool early = false;
     };
     DrawBatch batch;
+    uint8_t batchState[kStateBytes]{}; // of the open batch
     struct TexHashEntry
     {
         bool used = false;
@@ -2946,16 +2977,16 @@ private:
     {
         if (!slot.depthImage.image || rows == 0u)
             return true;
-        std::vector<float> depth(static_cast<size_t>(slot.width) * rows);
+        std::vector<uint16_t> depth(static_cast<size_t>(slot.width) * rows);
         for (uint32_t i = 0; i < slot.width * rows; ++i)
-            depth[i] = std::min(packed[i * 2u + 1u], 16777215u) / 16777215.f;
+            depth[i] = static_cast<uint16_t>(std::min(packed[i * 2u + 1u], 65535u));
         const uint32_t sc = slot.scale;
         if (sc != 1u && gpuUpscale)
-            return uploadImage(slot.depthImage, slot.width, rows, depth.data(), slot.width * 4u,
+            return uploadImage(slot.depthImage, slot.width, rows, depth.data(), slot.width * 2u,
                                VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, originY, VK_IMAGE_ASPECT_DEPTH_BIT, sc);
         if (sc != 1u)
             depth = upscaleRows(depth.data(), slot.width, rows, sc);
-        return uploadImage(slot.depthImage, slot.width * sc, rows * sc, depth.data(), slot.width * sc * 4u,
+        return uploadImage(slot.depthImage, slot.width * sc, rows * sc, depth.data(), slot.width * sc * 2u,
                            VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, originY * static_cast<int>(sc), VK_IMAGE_ASPECT_DEPTH_BIT);
     }
 
@@ -2972,7 +3003,7 @@ private:
 
     bool createLayouts()
     {
-        VkDescriptorSetLayoutBinding computeBindings[3]{};
+        VkDescriptorSetLayoutBinding computeBindings[4]{};
         computeBindings[0].binding = 0;
         computeBindings[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
         computeBindings[0].descriptorCount = 1;
@@ -2996,8 +3027,12 @@ private:
         layout.pSetLayouts = &computeSetLayout;
         if (failed(vkCreatePipelineLayout(device, &layout, nullptr, &computeLayout), "compute layout"))
             return false;
-        computeBindings[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         computeBindings[0].stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+        computeBindings[3] = computeBindings[0];
+        computeBindings[3].binding = 3;
+        computeBindings[3].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        computeBindings[3].stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
+        setInfo.bindingCount = 4;
         computeBindings[1].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
         computeBindings[2].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
         if (failed(vkCreateDescriptorSetLayout(device, &setInfo, nullptr, &rasterSetLayout), "raster set"))
@@ -3128,7 +3163,7 @@ private:
         attachments[0].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
         attachments[0].initialLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
         attachments[0].finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-        attachments[1].format = VK_FORMAT_D32_SFLOAT;
+        attachments[1].format = VK_FORMAT_D16_UNORM;
         attachments[1].samples = VK_SAMPLE_COUNT_1_BIT;
         attachments[1].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
         attachments[1].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
@@ -3758,7 +3793,14 @@ private:
 
     void writePrim(uint32_t index, const GpuCb &cb)
     {
-        std::memcpy(static_cast<uint8_t *>(uboMapped) + static_cast<size_t>(index) * kUboStride, &cb, sizeof(cb));
+        PrimVertex prim[3];
+        for (uint32_t i = 0; i < 3u; ++i)
+        {
+            prim[i] = {cb.pos[i][0], cb.pos[i][1], cb.stq[i][0], cb.stq[i][1], cb.stq[i][2], cb.zf[i][0], cb.zf[i][1],
+                       static_cast<uint32_t>(cb.col[i][0]) | (static_cast<uint32_t>(cb.col[i][1]) << 8) |
+                           (static_cast<uint32_t>(cb.col[i][2]) << 16) | (static_cast<uint32_t>(cb.col[i][3]) << 24)};
+        }
+        std::memcpy(static_cast<uint8_t *>(uboMapped) + static_cast<size_t>(index) * kUboStride, prim, sizeof(prim));
     }
 
     static void expandSprite(const GpuCb &cb, GpuCb &a, GpuCb &b)
@@ -3843,8 +3885,11 @@ private:
         vkCmdSetScissor(cmd, 0, 1, &scissor);
         VkDescriptorBufferInfo buf{};
         buf.buffer = ubo;
-        buf.offset = static_cast<VkDeviceSize>(saved.first) * kUboStride;
-        buf.range = static_cast<VkDeviceSize>(saved.count) * kUboStride;
+        buf.range = VK_WHOLE_SIZE;
+        VkDescriptorBufferInfo shared{};
+        shared.buffer = stateBuffer;
+        shared.offset = static_cast<VkDeviceSize>(saved.first) * kStateStride;
+        shared.range = kStateBytes;
         VkDescriptorImageInfo store{};
         store.imageView = saved.target->image.view;
         store.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
@@ -3852,12 +3897,16 @@ private:
         sample.sampler = sampler;
         sample.imageView = saved.view;
         sample.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-        VkWriteDescriptorSet writes[3]{};
+        VkWriteDescriptorSet writes[4]{};
         writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         writes[0].dstBinding = 0;
         writes[0].descriptorCount = 1;
-        writes[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-        writes[0].pBufferInfo = &buf;
+        writes[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+        writes[0].pBufferInfo = &shared;
+        writes[3] = writes[0];
+        writes[3].dstBinding = 3;
+        writes[3].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        writes[3].pBufferInfo = &buf;
         writes[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         writes[1].dstBinding = 1;
         writes[1].descriptorCount = 1;
@@ -3868,10 +3917,36 @@ private:
         writes[2].descriptorCount = 1;
         writes[2].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
         writes[2].pImageInfo = &sample;
-        vkCmdPushDescriptorSetKHR(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, rasterLayout, 0, 3, writes);
-        vkCmdDraw(cmd, saved.count * 3u, 1, 0, 0);
+        vkCmdPushDescriptorSetKHR(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, rasterLayout, 0, 4, writes);
+        vkCmdDraw(cmd, saved.count * 3u, 1, saved.first * 3u, 0);
         ++batches;
         recordNs += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - recordStart).count());
+    }
+
+    // True when no pixel of the triangle can fail the alpha test: most of the
+    // game's world has a test, and textures without holes. Such a draw can
+    // test and write depth before it is shaded.
+    static bool alphaPasses(const GpuCb &cb, const Texture *texture)
+    {
+        if (cb.ate == 0u || cb.atst == 1u)
+            return true;
+        if (cb.atst != 5u && cb.atst != 6u)
+            return false;
+        const uint32_t needed = cb.aref + (cb.atst == 6u ? 1u : 0u);
+        if (needed == 0u)
+            return true;
+        const uint32_t corners = cb.sprite != 0u ? 1u : 3u;
+        uint32_t alpha = 255u;
+        for (uint32_t i = 0; i < corners; ++i)
+            alpha = std::min(alpha, static_cast<uint32_t>(cb.col[i][3]));
+        if (cb.tme != 0u && cb.tcc != 0u)
+        {
+            if (!texture || cb.tcc != 1u)
+                return false;
+            const uint32_t lowest = texture->lowestAlpha;
+            alpha = cb.tfx == 0u ? (lowest * alpha) >> 7 : cb.tfx == 2u ? lowest + alpha : lowest;
+        }
+        return alpha >= needed;
     }
 
     bool recordDraw(const GpuCb &cb, Target &target, Texture *texture, uint32_t groupsX, uint32_t groupsY,
@@ -3882,7 +3957,7 @@ private:
         const bool fast = cb.abe == 0u && cb.fbmsk == 0u && cb.date == 0u && cb.ct24 == 0u && (cb.ate == 0u || cb.afail == 0u);
         // atst 1 is ALWAYS, so the alpha test cannot fail and early depth is safe.
         // A real alpha test can reject after the depth write, so those draws stay late.
-        const bool alphaFree = cb.ate == 0u || cb.atst == 1u || (cb.atst == 5u && cb.aref == 0u);
+        const bool alphaFree = alphaPasses(cb, texture);
         // PS2X_GS_VK_NOEARLY=1 keeps every depth test in the shader, against the
         // integer Z in the storage image (diagnostic).
         static const bool s_noEarly = []()
@@ -3946,7 +4021,8 @@ private:
         {
             depthTest = VK_TRUE;
             depthWrite = cb.zwrite != 0u ? VK_TRUE : VK_FALSE;
-            compare = cb.ztest == 3u ? VK_COMPARE_OP_GREATER : VK_COMPARE_OP_GREATER_OR_EQUAL;
+            // Only what is surely hidden; the shader compares exactly.
+            compare = VK_COMPARE_OP_GREATER_OR_EQUAL;
         }
         else if (cb.zwrite != 0u && cb.ztest != 0u)
         {
@@ -3954,9 +4030,13 @@ private:
             depthWrite = VK_TRUE;
         }
         const VkImageView view = texture && texture->image.view ? texture->image.view : white.view;
+        GpuCb shared = cb;
+        shared.sprite = 0u; // these two are in the corners already
+        shared.iip = 0u;
         const bool same = batch.open && batch.target == &target && batch.view == view && batch.pipeline == pipeline &&
                           batch.depthTest == depthTest && batch.depthWrite == depthWrite && batch.compare == compare &&
-                          batch.sx0 == sx0 && batch.sy0 == sy0 && batch.sx1 == sx1 && batch.sy1 == sy1;
+                          batch.sx0 == sx0 && batch.sy0 == sy0 && batch.sx1 == sx1 && batch.sy1 == sy1 &&
+                          std::memcmp(batchState, &shared.targetW, kStateBytes) == 0;
         if (batch.open && !same)
             flushBatch();
         target.colorAhead = false;
@@ -3978,6 +4058,10 @@ private:
             batch.sy1 = sy1;
             batch.first = flight * kUboSlots + uboSlot;
             batch.count = 0;
+            batch.alphaFree = alphaFree;
+            batch.early = early;
+            std::memcpy(batchState, &shared.targetW, kStateBytes);
+            std::memcpy(static_cast<uint8_t *>(stateMapped) + static_cast<size_t>(batch.first) * kStateStride, batchState, kStateBytes);
         }
         const uint32_t index = flight * kUboSlots + uboSlot;
         if (cb.sprite != 0u)
@@ -4281,7 +4365,7 @@ private:
             return nullptr;
         }
         Image depthImage{};
-        if (!createImage(gpuW, gpuH, VK_FORMAT_D32_SFLOAT,
+        if (!createImage(gpuW, gpuH, VK_FORMAT_D16_UNORM,
                          VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                          depthImage))
         {
@@ -4290,18 +4374,18 @@ private:
             destroyImage(image);
             return nullptr;
         }
-        std::vector<float> depthPixels(static_cast<size_t>(gpuW) * gpuH);
+        std::vector<uint16_t> depthPixels(static_cast<size_t>(gpuW) * gpuH);
         std::vector<uint8_t> rgba(static_cast<size_t>(gpuW) * gpuH * 4u);
         for (uint32_t i = 0; i < gpuW * gpuH; ++i)
         {
-            depthPixels[i] = std::min(pixels[i * 2u + 1u], 16777215u) / 16777215.f;
+            depthPixels[i] = static_cast<uint16_t>(std::min(pixels[i * 2u + 1u], 65535u));
             const uint32_t color = pixels[i * 2u];
             rgba[i * 4u] = static_cast<uint8_t>(color & 255u);
             rgba[i * 4u + 1u] = static_cast<uint8_t>((color >> 8) & 255u);
             rgba[i * 4u + 2u] = static_cast<uint8_t>((color >> 16) & 255u);
             rgba[i * 4u + 3u] = static_cast<uint8_t>((color >> 24) & 255u);
         }
-        if (!uploadImage(depthImage, gpuW, gpuH, depthPixels.data(), gpuW * 4u,
+        if (!uploadImage(depthImage, gpuW, gpuH, depthPixels.data(), gpuW * 2u,
                          VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, 0, VK_IMAGE_ASPECT_DEPTH_BIT))
         {
             giveStaging(staging, stagingMemory, stagingBytes);
@@ -4325,7 +4409,7 @@ private:
             return nullptr;
         }
         colorImage.view = makeView(colorImage.image, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT);
-        VkImageView depthView = makeView(depthImage.image, VK_FORMAT_D32_SFLOAT, VK_IMAGE_ASPECT_DEPTH_BIT);
+        VkImageView depthView = makeView(depthImage.image, VK_FORMAT_D16_UNORM, VK_IMAGE_ASPECT_DEPTH_BIT);
         VkImageView attachments[2] = {colorImage.view, depthView};
         VkFramebufferCreateInfo fbInfo{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
         fbInfo.renderPass = rasterPass;
@@ -4615,6 +4699,7 @@ private:
         slot->blocks = blocks;
         slot->image = image;
         slot->copiedFrom = &target;
+        slot->lowestAlpha = 0;
         slot->copiedSerial = target.drawSerial;
         texHashDirty = true;
         return slot;
@@ -4818,6 +4903,10 @@ private:
         }
         slot->live = !feedback;
         slot->stale = false;
+        uint32_t lowest = 255u << 24;
+        for (const uint32_t pixel : pixels)
+            lowest = std::min(lowest, pixel & 0xFF000000u);
+        slot->lowestAlpha = static_cast<uint8_t>(lowest >> 24);
         slot->copiedFrom = nullptr;
         slot->traced.reset();
         slot->content = content;
@@ -4899,13 +4988,13 @@ private:
         cb.box[1] = static_cast<uint32_t>(minY);
         cb.box[2] = static_cast<uint32_t>(maxX);
         cb.box[3] = static_cast<uint32_t>(maxY);
-        if (this->batch.open && uboSlot < kSubmitSlots)
+        if (this->batch.open && uboSlot < kSubmitSlots && alphaPasses(cb, run.texture) == this->batch.alphaFree)
         {
             // Same state as the triangle before: only its constants are new.
             writePrim(flight * kUboSlots + uboSlot, cb);
             ++uboSlot;
             ++this->batch.count;
-            ++slowDraws;
+            ++(this->batch.early ? earlyDraws : slowDraws);
         }
         else if (!recordDraw(cb, target, run.texture, 0u, 0u, run.sx0, run.sy0, run.sx1, run.sy1))
         {
@@ -5220,7 +5309,7 @@ private:
         cb.tme = state.prim.tme ? 1u : 0u;
         cb.sprite = kind == GS_PRIM_SPRITE ? 1u : 0u;
         cb.iip = state.prim.iip ? 1u : 0u;
-        cb.tail[0] = target->scale;
+        cb.scale = target->scale;
         if (target->fbp == sceneFbp && sceneTurned)
         {
             sceneTurned = false;
@@ -5234,7 +5323,7 @@ private:
             sceneOffset[0] = static_cast<float>(ofx);
             sceneOffset[1] = static_cast<float>(ofy);
             if (ps2x::settings::get().bumpMaps)
-                cb.tail[1] = kBumpPercent;
+                cb.bump = kBumpPercent;
         }
         run.scene = scene;
         const uint32_t groupsX = (static_cast<uint32_t>(maxX - minX) + 8u) / 8u;

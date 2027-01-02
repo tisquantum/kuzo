@@ -44,11 +44,6 @@ namespace ps2x::iop::detail
         m_spu2.reset();
     }
 
-    uint32_t IopMemory::physicalAddress(uint32_t address) noexcept
-    {
-        return address & 0x1FFFFFFFu;
-    }
-
     uint8_t IopMemory::read8(uint32_t address) const
     {
         const uint32_t phys = physicalAddress(address);
@@ -74,15 +69,9 @@ namespace ps2x::iop::detail
         return static_cast<uint16_t>(read8(address) | (static_cast<uint16_t>(read8(address + 1u)) << 8u));
     }
 
-    uint32_t IopMemory::read32(uint32_t address) const
+    uint32_t IopMemory::read32Slow(uint32_t address) const
     {
         const uint32_t phys = physicalAddress(address);
-        if ((phys & 3u) == 0u && phys + 3u < RamSize)
-        {
-            uint32_t value;
-            std::memcpy(&value, m_ram.data() + phys, sizeof(value));
-            return value;
-        }
         if ((phys & 3u) == 0u && phys >= ScratchBase && phys + 3u < ScratchBase + ScratchSize)
         {
             uint32_t value;

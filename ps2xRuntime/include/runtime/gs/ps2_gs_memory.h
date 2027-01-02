@@ -563,6 +563,11 @@ namespace GSMem
 
 	void WriteNull(u8* data, u32 bp, u32 bw, u32 x, u32 y, u32 value);
 
+	// Writes count pixels from packed transfer data, all in one row of one page.
+	// The same bytes as one Write per pixel. T4 kinds take two pixels per source
+	// byte, low half first. False, and nothing written, for an unknown format.
+	bool WriteRow(u8* data, u32 psm, u32 bp, u32 bw, u32 x, u32 y, const u8* src, u32 count);
+
 	u32 ReadCT32(u8* data, u32 bp, u32 bw, u32 x, u32 y);
 	u32 ReadZ32(u8* data, u32 bp, u32 bw, u32 x, u32 y);
 

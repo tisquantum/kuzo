@@ -5233,11 +5233,20 @@ VuNativeResult vu1RunNativeBlock(VU1State &state, const uint8_t *vuCode, uint32_
         return result;
     }
     VuMxcsr mxcsr;
+    const auto sendKick = [&](uint32_t cycles)
+    {
+        if (!pending.kicked || pending.storePending)
+            return false;
+        mxcsr.suspend();
+        const bool sent = pending.kicked(pending.kickContext, cycles, result.xgkickAddr, result.xgkickIndex);
+        mxcsr.resume();
+        return sent;
+    };
     execute(entry, workingClip);
     if (kickedNow)
     {
         result.xgkick = true;
-        xgkickActive = true;
+        xgkickActive = !sendKick(entry->instructions);
         kickedNow = false;
     }
     uint32_t total = entry->instructions;
@@ -5708,7 +5717,7 @@ VuNativeResult vu1RunNativeBlock(VU1State &state, const uint8_t *vuCode, uint32_
         {
             result.xgkick = true;
             result.xgkickIndex += total;
-            xgkickActive = true;
+            xgkickActive = !sendKick(total + next->instructions);
             kickedNow = false;
         }
         for (uint32_t i = 0u; i < keptFlagCount && result.flagTailCount < 3u; ++i)

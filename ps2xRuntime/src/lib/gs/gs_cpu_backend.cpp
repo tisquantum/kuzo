@@ -77,6 +77,34 @@ namespace
         }
     }
 
+    // Bits each pixel takes in the data of a transfer, or 0.
+    uint32_t transferBitsPerPixel(uint32_t psm)
+    {
+        switch (psm)
+        {
+        case GS_PSM_CT32:
+        case GS_PSM_Z32:
+            return 32u;
+        case GS_PSM_CT24:
+        case GS_PSM_Z24:
+            return 24u;
+        case GS_PSM_CT16:
+        case GS_PSM_CT16S:
+        case GS_PSM_Z16:
+        case GS_PSM_Z16S:
+            return 16u;
+        case GS_PSM_T8:
+        case GS_PSM_T8H:
+            return 8u;
+        case GS_PSM_T4:
+        case GS_PSM_T4HL:
+        case GS_PSM_T4HH:
+            return 4u;
+        default:
+            return 0u;
+        }
+    }
+
     bool swizzlePageExtent(uint32_t psm, uint32_t &pageW, uint32_t &pageH)
     {
         if (linearPageExtent(psm, pageW, pageH))
@@ -2780,9 +2808,8 @@ void GSCpuBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes)
     const int shiftX = hasPages ? std::countr_zero(pageW) : 0;
     const int shiftY = hasPages ? std::countr_zero(pageH) : 0;
     uint64_t notedPage = ~0ull;
-    const auto put = [&](uint32_t x, uint32_t y, uint32_t value)
+    const auto notePage = [&](uint32_t x, uint32_t y)
     {
-        writePixel(m_vram, dbp, dbw, x, y, value);
         const uint64_t page = hasPages ? (static_cast<uint64_t>(y >> shiftY) << 32) | (x >> shiftX) : 0u;
         if (page == notedPage)
             return;
@@ -2797,6 +2824,11 @@ void GSCpuBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes)
             else
                 entry.linear.DropAll();
         });
+    };
+    const auto put = [&](uint32_t x, uint32_t y, uint32_t value)
+    {
+        writePixel(m_vram, dbp, dbw, x, y, value);
+        notePage(x, y);
     };
 
     const uint32_t rowEnd = dsax + rrw;
@@ -2817,8 +2849,29 @@ void GSCpuBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes)
         }
     };
 
+    const uint32_t sourceBits = transferBitsPerPixel(dpsm);
     while (offset < sizeBytes && m_transferState.direction == 0u)
     {
+        // As many pixels at once as this row, this page and the data have.
+        if (hasPages && sourceBits != 0u && m_transferState.x < rowEnd)
+        {
+            const uint32_t x = m_transferState.x;
+            const uint32_t y = m_transferState.y;
+            uint32_t count = std::min({rowEnd - x, pageW - (x & (pageW - 1u)),
+                                       m_transferState.totalPixels - m_transferState.copiedPixels,
+                                       static_cast<uint32_t>((static_cast<uint64_t>(sizeBytes - offset) * 8u) / sourceBits)});
+            if (sourceBits == 4u)
+                count &= ~1u; // whole source bytes
+            if (count != 0u && GSMem::WriteRow(m_vram, dpsm, dbp, dbw, x, y, data + offset, count))
+            {
+                notePage(x, y);
+                offset += count * sourceBits / 8u;
+                m_transferState.copiedPixels += count - 1u;
+                m_transferState.x += count - 1u;
+                nextPixel();
+                continue;
+            }
+        }
         switch (dpsm)
         {
         case GS_PSM_CT32:

@@ -2222,6 +2222,58 @@ void register_ps2_gs_tests()
                      "PSMT8 final texel in a 128x64 page should land at the final byte");
         });
 
+        tc.Run("a row of pixels is stored like the same pixels one by one", [](TestCase &t)
+        {
+            GSMem::InitLookupTables();
+            using Write = void (*)(uint8_t *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
+            struct Format
+            {
+                uint32_t psm, bits, pageW;
+                Write write;
+            };
+            const Format formats[] = {
+                {GS_PSM_CT32, 32u, 64u, GSMem::WriteCT32}, {GS_PSM_Z32, 32u, 64u, GSMem::WriteZ32},
+                {GS_PSM_CT24, 24u, 64u, GSMem::WriteCT24}, {GS_PSM_Z24, 24u, 64u, GSMem::WriteZ24},
+                {GS_PSM_CT16, 16u, 64u, GSMem::WriteCT16}, {GS_PSM_CT16S, 16u, 64u, GSMem::WriteCT16S},
+                {GS_PSM_Z16, 16u, 64u, GSMem::WriteZ16}, {GS_PSM_Z16S, 16u, 64u, GSMem::WriteZ16S},
+                {GS_PSM_T8, 8u, 128u, GSMem::WriteP8}, {GS_PSM_T8H, 8u, 64u, GSMem::WriteP8H},
+                {GS_PSM_T4, 4u, 128u, GSMem::WriteP4}, {GS_PSM_T4HL, 4u, 64u, GSMem::WriteP4HL},
+                {GS_PSM_T4HH, 4u, 64u, GSMem::WriteP4HH}};
+            uint32_t seed = 12345u;
+            const auto random = [&seed](uint32_t below)
+            {
+                seed = seed * 1664525u + 1013904223u;
+                return (seed >> 8) % below;
+            };
+            std::vector<uint8_t> start(PS2_GS_VRAM_SIZE);
+            for (uint8_t &byte : start)
+                byte = static_cast<uint8_t>(random(256u));
+            std::vector<uint8_t> source(1024u);
+            for (uint8_t &byte : source)
+                byte = static_cast<uint8_t>(random(256u));
+            for (const Format &format : formats)
+            {
+                std::vector<uint8_t> one = start, row = start;
+                for (uint32_t round = 0u; round < 400u; ++round)
+                {
+                    const uint32_t bp = round < 40u ? 0x3FE0u + random(32u) : random(0x4000u); // some wrap around
+                    const uint32_t bw = 1u + random(16u), x = random(1024u), y = random(1024u);
+                    const uint32_t count = 1u + random(format.pageW - x % format.pageW);
+                    for (uint32_t i = 0u; i < count; ++i)
+                    {
+                        uint32_t value = 0u;
+                        if (format.bits == 4u)
+                            value = (source[i / 2u] >> ((i & 1u) * 4u)) & 0xFu;
+                        else
+                            std::memcpy(&value, source.data() + i * format.bits / 8u, format.bits / 8u);
+                        format.write(one.data(), bp, bw, x + i, y, value);
+                    }
+                    t.IsTrue(GSMem::WriteRow(row.data(), format.psm, bp, bw, x, y, source.data(), count), "format is known");
+                }
+                t.IsTrue(one == row, "both ways must leave the same memory");
+            }
+        });
+
         tc.Run("GIF REGLIST with odd register count consumes 128-bit padding before next tag", [](TestCase &t)
         {
             std::vector<uint8_t> vram(PS2_GS_VRAM_SIZE, 0u);

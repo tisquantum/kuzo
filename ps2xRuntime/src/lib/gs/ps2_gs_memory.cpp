@@ -255,6 +255,57 @@ namespace GSMem
         }
     }
 
+    namespace
+    {
+        template <PixelStorageMode psm, u32 SourceBits>
+        void writeRow(const typename PixelStorageTraits<psm>::PageLookupTableT& table, u8* data,
+                      u32 bp, u32 bw, u32 x, u32 y, const u8* src, u32 count)
+        {
+            using Traits = PixelStorageTraits<psm>;
+            using PackedT = typename Traits::PackedT;
+            constexpr auto extent = Traits::PageExtent();
+            const u32 page = static_cast<u32>(Traits::PageId(bp, bw, x, y) * Traits::PixelsPerPage());
+            const auto& row = table[bp % Traits::BlocksPerPage()][y % extent.y];
+            const u32 first = x % extent.x;
+            for (u32 i = 0; i < count; ++i)
+            {
+                const u32 bits = (page + row[first + i]) * UnpackedBitWidth(psm) + static_cast<u32>(Traits::BitOffset());
+                u8* ptr = data + ((bits / 8u) & (MEMORY_SIZE - sizeof(PackedT)));
+                if constexpr (SourceBits == 4u)
+                {
+                    const u32 shift = bits % 8u;
+                    const u32 value = (src[i / 2u] >> ((i & 1u) * 4u)) & 0x0Fu;
+                    *ptr = static_cast<u8>((*ptr & ~(0x0Fu << shift)) | (value << shift));
+                }
+                else if constexpr (SourceBits == 24u)
+                    std::memcpy(ptr, src + i * 3u, 3u); // the top byte stays
+                else
+                    std::memcpy(ptr, src + i * (SourceBits / 8u), SourceBits / 8u);
+            }
+        }
+    }
+
+    bool WriteRow(u8* data, u32 psm, u32 bp, u32 bw, u32 x, u32 y, const u8* src, u32 count)
+    {
+        switch (static_cast<PixelStorageMode>(psm & 0x3Fu))
+        {
+        case C32: writeRow<C32, 32u>(PageTableC32, data, bp, bw, x, y, src, count); return true;
+        case Z32: writeRow<Z32, 32u>(PageTableZ32, data, bp, bw, x, y, src, count); return true;
+        case C24: writeRow<C24, 24u>(PageTableC32, data, bp, bw, x, y, src, count); return true;
+        case Z24: writeRow<Z24, 24u>(PageTableZ32, data, bp, bw, x, y, src, count); return true;
+        case C16: writeRow<C16, 16u>(PageTableC16, data, bp, bw, x, y, src, count); return true;
+        case C16S: writeRow<C16S, 16u>(PageTableC16S, data, bp, bw, x, y, src, count); return true;
+        case Z16: writeRow<Z16, 16u>(PageTableZ16, data, bp, bw, x, y, src, count); return true;
+        case Z16S: writeRow<Z16S, 16u>(PageTableZ16S, data, bp, bw, x, y, src, count); return true;
+        case P8: writeRow<P8, 8u>(PageTableP8, data, bp, bw, x, y, src, count); return true;
+        case P8H: writeRow<P8H, 8u>(PageTableC32, data, bp, bw, x, y, src, count); return true;
+        case P4: writeRow<P4, 4u>(PageTableP4, data, bp, bw, x, y, src, count); return true;
+        case P4HL: writeRow<P4HL, 4u>(PageTableC32, data, bp, bw, x, y, src, count); return true;
+        case P4HH: writeRow<P4HH, 4u>(PageTableC32, data, bp, bw, x, y, src, count); return true;
+        default: return false;
+        }
+    }
+
     void WriteCT32(u8* data, u32 bp, u32 bw, u32 x, u32 y, u32 value)
     {
         PixelStorageTraits<C32>::Write(PageTableC32, data, bp, bw, x, y, value);

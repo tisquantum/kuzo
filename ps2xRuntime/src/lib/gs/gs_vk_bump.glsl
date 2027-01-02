@@ -1,4 +1,4 @@
-// Bump shading (GS.tail[1], in percent; 0 leaves the game's own picture as it
+// Bump shading (GS.bump, in percent; 0 leaves the game's own picture as it
 // is). The textures are paintings with light and dark in them, so what is
 // bright counts as raised. Slopes that face a soft light from the upper left
 // get a little lighter and the others a little darker, in two sizes: brush
@@ -33,7 +33,7 @@ float bumpShade(vec2 uv, vec2 dx, vec2 dy, uvec4 texel) {
     float broad = bumpHeight(uv - along * 3.0, centre) - bumpHeight(uv + along * 3.0, centre);
     // By contrast, not brightness: dark paintings have relief too.
     float slope = (fine * 0.6 + broad * 0.5) / (centre + 24.0);
-    slope *= float(GS.tail[1]) * 0.01;
+    slope *= float(GS.bump) * 0.01;
     slope /= 1.0 + abs(slope) * 3.0; // at most a third, without hard edges
     return 1.0 + slope * near;
 }

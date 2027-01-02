@@ -60,49 +60,68 @@ struct IopPump
     alignas(64) std::atomic<uint64_t> consumed{0};
     alignas(64) std::atomic<uint32_t> busy{0};
     alignas(64) std::atomic<bool> stop{false};
-    // The EE is waiting in flush(): skip the rest of the pause below.
-    alignas(64) std::atomic<bool> urgent{false};
     std::atomic<bool> started{false};
+
+    // IOP work for about a millisecond of the game: what has to wait before the
+    // pump wakes up. Spinning instead took a whole core, which on a small
+    // processor the other threads and the GPU's clock need more.
+    static constexpr uint64_t kWakeCycles = 300000u;
+    static constexpr uint32_t kQuietPauses = 512u; // ~10 us before it sleeps
+
+    alignas(64) std::atomic<uint32_t> asleep{0};
+    std::atomic<uint32_t> wakeups{0};
+
+    void wake()
+    {
+        if (asleep.load() != 0u)
+        {
+            wakeups.fetch_add(1u);
+            wakeups.notify_one();
+        }
+    }
+
+    // Runs what is posted, unless the other thread is doing that.
+    bool runPosted()
+    {
+        if (busy.exchange(1u, std::memory_order_acq_rel) != 0u)
+            return false;
+        ps2x::iop::IopSubsystem *subsystem = iop.load(std::memory_order_acquire);
+        const uint64_t target = posted.load(std::memory_order_acquire);
+        const uint64_t done = consumed.load(std::memory_order_relaxed);
+        if (subsystem && target > done && !stop.load(std::memory_order_acquire))
+        {
+            tlsInPump() = true;
+            subsystem->runEeCycles(target - done);
+            tlsInPump() = false;
+            consumed.store(target, std::memory_order_release);
+        }
+        busy.store(0u, std::memory_order_release);
+        return true;
+    }
 
     void loop()
     {
-        // A pause between checks, with no load of the posted counter. Reading
-        // it on every pause pulled that line off the EE. A couple thousand
-        // pauses is well under the few hundred EE cycles the pad and SIF
-        // paths will tolerate.
         uint32_t quiet = 0u;
-        for (;;)
+        while (!stop.load(std::memory_order_acquire))
         {
-            if (stop.load(std::memory_order_acquire))
-                return;
-            if (quiet != 0u)
+            if (iop.load(std::memory_order_acquire) && posted.load(std::memory_order_acquire) - consumed.load(std::memory_order_acquire) >= kWakeCycles)
+            {
+                runPosted();
+                quiet = 0u;
+                continue;
+            }
+            if (++quiet < kQuietPauses)
             {
                 _mm_pause();
-                if (++quiet < 2048u && !urgent.load(std::memory_order_relaxed))
-                    continue;
-                quiet = 0u;
-            }
-            ps2x::iop::IopSubsystem *subsystem = iop.load(std::memory_order_acquire);
-            const uint64_t target = posted.load(std::memory_order_acquire);
-            const uint64_t done = consumed.load(std::memory_order_relaxed);
-            if (!subsystem || target <= done)
-            {
-                quiet = 1u;
                 continue;
             }
             quiet = 0u;
-            busy.store(1u, std::memory_order_release);
-            subsystem = iop.load(std::memory_order_acquire);
-            const uint64_t batchTarget = posted.load(std::memory_order_acquire);
-            const uint64_t batchDone = consumed.load(std::memory_order_relaxed);
-            if (subsystem && batchTarget > batchDone && !stop.load(std::memory_order_acquire))
-            {
-                tlsInPump() = true;
-                subsystem->runEeCycles(batchTarget - batchDone);
-                tlsInPump() = false;
-                consumed.store(batchTarget, std::memory_order_release);
-            }
-            busy.store(0u, std::memory_order_release);
+            const uint32_t seen = wakeups.load();
+            asleep.store(1u);
+            // Posted before the flag was up: nobody would wake us for it.
+            if (!stop.load() && posted.load() - consumed.load() < kWakeCycles)
+                wakeups.wait(seen);
+            asleep.store(0u);
         }
     }
 
@@ -145,8 +164,10 @@ struct IopPump
         local += cycles;
         if (local >= kPostChunk)
         {
-            posted.fetch_add(local, std::memory_order_release);
+            const uint64_t now = posted.fetch_add(local) + local;
             local = 0u;
+            if (now - consumed.load(std::memory_order_relaxed) >= kWakeCycles)
+                wake();
         }
     }
 
@@ -177,20 +198,20 @@ struct IopPump
         const uint64_t target = posted.load(std::memory_order_acquire);
         if (consumed.load(std::memory_order_acquire) >= target && busy.load(std::memory_order_acquire) == 0u)
             return;
-        struct Urgent
-        {
-            std::atomic<bool> &flag;
-            explicit Urgent(std::atomic<bool> &f) : flag(f) { flag.store(true, std::memory_order_relaxed); }
-            ~Urgent() { flag.store(false, std::memory_order_relaxed); }
-        } hurry(urgent);
+        // Doing it here is quicker than waking the pump for it.
         while (busy.load(std::memory_order_acquire) != 0u ||
                consumed.load(std::memory_order_acquire) < target)
-            _mm_pause();
+        {
+            if (!runPosted() || stop.load(std::memory_order_acquire))
+                _mm_pause();
+        }
     }
 
     void shutdown()
     {
-        stop.store(true, std::memory_order_release);
+        stop.store(true);
+        wakeups.fetch_add(1u);
+        wakeups.notify_one();
         std::thread exiting;
         {
             std::lock_guard lock(startMu);

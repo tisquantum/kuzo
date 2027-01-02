@@ -311,6 +311,11 @@ private:
     void flushPipelines();
     void drainXgkick();
     void progressXgkick();
+    static bool sendNativeKick(void *context, uint32_t cycles, uint32_t kickAddr, uint32_t kickAt);
+    bool runEmptyProgram(const uint8_t *vuCode, uint32_t codeSize);
+    bool onlyEndFollows(uint32_t pc);
+    std::array<uint8_t, kMaxDecodedPairs> m_endFollows{}; // 0 unknown, 1 yes, 2 no
+    uint64_t m_endFollowsGeneration = ~0ull;
     static uint32_t syncNativeKick(void *context, uint32_t cycles, uint32_t kickAddr, uint32_t kickAt);
     void finishXgkick();
     uint64_t calculatePairReadyCycle(const DecodedInstructionPair &decoded) const;

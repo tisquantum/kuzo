@@ -28,9 +28,8 @@ namespace
     // How long the worker polls for the next command before it sleeps. A
     // scene sends a primitive every few microseconds; sleeping between them
     // made each one cost the producer a wake syscall.
-    // VU1 spends longer than a few primitives between kicks. A 200us spin let
-    // the worker sleep in those gaps, and each following kick paid a wake.
-    constexpr std::chrono::microseconds kWorkerSpin{1500};
+    // Spinning for longer measured no faster, and keeps a core from resting.
+    constexpr std::chrono::microseconds kWorkerSpin{100};
 }
 
 bool GSThreadedBackend::EnabledByEnvironment()

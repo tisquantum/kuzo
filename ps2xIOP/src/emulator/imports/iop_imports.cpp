@@ -43,9 +43,36 @@ namespace ps2x::iop::detail
     void IopImportRegistry::reset()
     {
         m_libraries.clear();
+        m_stubs.clear();
     }
 
-    std::optional<IopImportCall> IopImportRegistry::decode(uint32_t pc) const
+    const IopImportCall *IopImportRegistry::decodeStub(uint32_t pc)
+    {
+        const uint32_t delay = m_memory.read32(pc + 4u);
+        if ((delay & 0xFFFF0000u) != 0x24000000u)
+            return nullptr;
+        if (const auto it = m_stubs.find(pc); it != m_stubs.end())
+        {
+            const KnownStub &known = it->second;
+            if (known.delay == delay && m_memory.read32(known.table) == kImportMagic &&
+                m_memory.read32(known.table + 8u) == known.words[0] &&
+                m_memory.read32(known.table + 12u) == known.words[1] &&
+                m_memory.read32(known.table + 16u) == known.words[2])
+                return &known.call;
+            m_stubs.erase(it); // another module is there now
+        }
+        KnownStub found;
+        std::optional<IopImportCall> call = search(pc, found.table);
+        if (!call)
+            return nullptr;
+        found.delay = delay;
+        for (uint32_t i = 0u; i < 3u; ++i)
+            found.words[i] = m_memory.read32(found.table + 8u + i * 4u);
+        found.call = std::move(*call);
+        return &m_stubs.insert_or_assign(pc, std::move(found)).first->second.call;
+    }
+
+    std::optional<IopImportCall> IopImportRegistry::search(uint32_t pc, uint32_t &tableAddress) const
     {
         if (m_memory.read32(pc) != 0x03E00008u)
             return std::nullopt;
@@ -89,6 +116,7 @@ namespace ps2x::iop::detail
             }
             if (valid)
             {
+                tableAddress = table;
                 return IopImportCall{
                     trimLibraryName(name),
                     static_cast<uint16_t>(delay & 0xFFFFu),

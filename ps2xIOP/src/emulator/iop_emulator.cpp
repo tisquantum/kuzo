@@ -182,6 +182,8 @@ namespace ps2x::iop::detail
 
         void schedulePendingDma()
         {
+            if (!memory.hasDmaStart())
+                return;
             if (const auto dma = memory.takeDmaStart())
                 pendingDmaInterrupts[dma->irq] = totalCycles + dma->delayCycles;
         }
@@ -407,9 +409,11 @@ namespace ps2x::iop::detail
             if (checkInterrupt(cpu))
                 return true;
 
-            if (const auto import = imports.decode(cpu.pc))
+            if (const IopImportCall *import = imports.decode(cpu.pc))
             {
-                const ImportDisposition disposition = dispatchImport(*import, cpu);
+                // A copy: a call can load a module, which changes the list.
+                const IopImportCall call = *import;
+                const ImportDisposition disposition = dispatchImport(call, cpu);
                 ++totalInstructions;
                 ++totalCycles;
                 if (disposition == ImportDisposition::JumpToGuest)

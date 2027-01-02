@@ -72,10 +72,14 @@ namespace
     bool waitPrecisely(std::condition_variable &cv, std::unique_lock<std::mutex> &lock,
                        std::chrono::steady_clock::time_point deadline, Ready ready, Poll poll)
     {
-        constexpr auto kSpin = std::chrono::microseconds(1500);
 #ifdef _WIN32
         static const bool fineTimer = timeBeginPeriod(1u) == TIMERR_NOERROR;
         (void)fineTimer;
+        // Wine waits with Linux's timers.
+        static const bool wine = GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_version") != nullptr;
+        const auto kSpin = std::chrono::microseconds(wine ? 300 : 1500);
+#else
+        constexpr auto kSpin = std::chrono::microseconds(300);
 #endif
         if (deadline - std::chrono::steady_clock::now() > kSpin && cv.wait_until(lock, deadline - kSpin, ready))
             return true;
@@ -1903,6 +1907,16 @@ void EeScheduler::applyPendingPreemption()
 void EeScheduler::processPendingEvents()
 {
     assertExecutor();
+    // Twice per jump between game functions, and nearly always with nothing to
+    // do. Posters set the flag last, so an event missed here is seen next time;
+    // the flag is not touched, and the barriers below are skipped.
+    {
+        const uint64_t next = m_nextDeadlineCycle.load(std::memory_order_acquire);
+        if (!m_checkpointPending.load(std::memory_order_acquire) && m_pendingEeTimerInterrupts == 0u &&
+            !m_rescheduleRequested && (next == 0u || m_eeCycle < next) &&
+            m_eventCount.load(std::memory_order_acquire) == 0u && !m_stopRequested.load(std::memory_order_acquire))
+            return;
+    }
     processDueDeadlines();
     const uint32_t timerInterrupts = m_pendingEeTimerInterrupts;
     m_pendingEeTimerInterrupts = 0u;
